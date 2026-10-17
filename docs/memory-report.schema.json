@@ -1,0 +1,115 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://personal-context.local/memory-report.schema.json",
+  "title": "Personal Context memory report",
+  "type": "object",
+  "required": [
+    "reports"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "protocol": {
+      "const": "personal-context/memory-report"
+    },
+    "version": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1
+    },
+    "agent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "session": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "model": {
+          "type": "string",
+          "maxLength": 64
+        }
+      }
+    },
+    "reports": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 20,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "operation",
+          "category",
+          "evidence",
+          "reason"
+        ],
+        "properties": {
+          "operation": {
+            "enum": [
+              "create",
+              "update",
+              "delete"
+            ]
+          },
+          "category": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "content": {
+            "type": "string",
+            "maxLength": 8000
+          },
+          "evidence": {
+            "type": "string",
+            "maxLength": 500
+          },
+          "reason": {
+            "type": "string",
+            "maxLength": 300
+          },
+          "confidence": {
+            "enum": [
+              "stated",
+              "observed"
+            ]
+          },
+          "observed_at": {
+            "type": "string"
+          },
+          "tags": {
+            "type": "array",
+            "maxItems": 10,
+            "items": {
+              "type": "string",
+              "maxLength": 30
+            }
+          },
+          "target": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "version"
+            ],
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "version": {
+                "type": "integer",
+                "minimum": 1
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

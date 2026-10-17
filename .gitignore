@@ -1,0 +1,47 @@
+# --- Python / build artefacts (regenerable) ---
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+dist/
+build/
+node_modules/
+
+# --- Secrets and credentials ---
+.env
+.env.*
+*.key
+*.pem
+credentials/
+config-backups/
+WindowsVault*
+
+# --- User personal data (never commit) ---
+# Live data lives OUTSIDE this repo (%LOCALAPPDATA%\PersonalAIContextPreview-V6).
+# These patterns guard against an isolated dev/test data dir being committed.
+data/
+data-*/
+test-data/
+test-data-*/
+.runtime/
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.sqlite3-journal
+
+# --- Test / E2E artefacts (default outputs go to the system temp dir;
+#     PAC_SHOTS_DIR / PAC_ARTIFACT_DIR are explicit opt-ins) ---
+.e2e/
+playwright-report/
+test-results/
+/screenshots/
+*.log
+
+# --- Local scratch ---
+scratch/
+tmp/
+*.tmp
