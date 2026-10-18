@@ -32,6 +32,9 @@ test-data-*/
 *.sqlite3-wal
 *.sqlite3-shm
 *.sqlite3-journal
+# Pre-upgrade snapshots (memory.sqlite3.pre-schema-N-<time>.bak) hold a full
+# copy of the personal database.
+*.bak
 
 # --- Test / E2E artefacts (default outputs go to the system temp dir;
 #     PAC_SHOTS_DIR / PAC_ARTIFACT_DIR are explicit opt-ins) ---

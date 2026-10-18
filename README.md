@@ -55,8 +55,9 @@ Personal Context 是一个本地优先的个人上下文管理工具：你在自
   [Phase 2 架构](docs/architecture/PHASE2_ARCHITECTURE.md)（计划中）。
 - Red Pill（最大范围开放模式）仅保留设计说明，没有实现真实开关。
 - 定时采集只生成提示词，本版本不会替你执行无人值守调度。
-- 「默认拒绝」策略迁移（无策略行即拒绝）**尚未实施**，4 个对应测试保持
-  xfail 占位，见 [策略迁移计划](docs/engineering/policy-migration-plan.md)。
+- 「默认拒绝」已实施（PAC-G01）：没有明确授权就没有读取与写入权限；旧版本里
+  从未设置过权限的 AI 连接升级后保持拒绝，需要你逐个重新授权。细节与回退办法见
+  [策略迁移计划](docs/engineering/policy-migration-plan.md)。
 
 ## 安装要求
 
@@ -122,8 +123,9 @@ Personal Context 是一个本地优先的个人上下文管理工具：你在自
   AI 客户端配置。
 - 截图、性能产物默认写入系统临时目录；需要保留时用
   `PAC_SHOTS_DIR` / `PAC_ARTIFACT_DIR` 或 `--out` 显式指定。
-- 4 个「默认拒绝迁移」测试保持 xfail，是尚未实现的安全行为的占位，
-  不允许删除。
+- 原先 4 个「默认拒绝迁移」xfail 占位测试已随 PAC-G01 转为真实通过的测试，
+  不允许删除或放宽断言；`tests/test_g01_*.py` 覆盖默认拒绝、来源生命周期与
+  最小前端适配。
 
 ### 目录说明
 

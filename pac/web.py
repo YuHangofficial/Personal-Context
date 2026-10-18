@@ -7,7 +7,7 @@ from functools import partial
 from pathlib import Path
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import FileResponse, JSONResponse
-from .profile import Store
+from .profile import Store, explicit_policy
 from .store import Denied, PROFILE_KEYS, uid
 from .service import Service
 from .sources import Sources
@@ -290,7 +290,7 @@ def create_app(root, login_secret, port=8798, test_mode=False, launch_ticket=Non
         if action == 'entry-allow': return store.clear_entry_deny(data['client'],data['id'])
         if action == 'access-preview': return store.preview(data['client'])
         if action == 'client-policy-update':
-            return store.update_client_policy(data['client'], data.get('can_write', True),
+            return store.update_client_policy(data['client'], data.get('can_write'),
                                               data['categories'])
         if action == 'collection-prompt':
             from .collection import manual_prompt, scheduled_prompt
@@ -383,6 +383,14 @@ def create_app(root, login_secret, port=8798, test_mode=False, launch_ticket=Non
         elif action == 'connect-preview':
             if test_mode: (Path(root)/'test-client-home').mkdir(exist_ok=True)
             project = data.get('project') or None
+            # Whatever will be able to read the personal profile needs the owner's
+            # explicit choice before anything is generated: an omitted field is a
+            # refusal, never "everything". A user-level connection always carries
+            # profile access; a project connection only when `profile` is set.
+            profile = bool(data.get('profile', False))
+            needs_policy = profile or not project
+            policy = (explicit_policy(data.get('can_write', False), data.get('categories'))
+                      if needs_policy else (False, None))
             if project:
                 located = store.locate(data['path'])
                 if located != {'status': 'matched', 'project_ids': [project]}:
@@ -393,8 +401,8 @@ def create_app(root, login_secret, port=8798, test_mode=False, launch_ticket=Non
             preview = connections.plan(root, data['client'], data.get('path'), client_id,user_level=not project,home=(Path(root)/'test-client-home') if test_mode else None)
             identifier = secrets.token_urlsafe(20)
             previews[identifier] = {'plan': preview, 'token': token, 'project': project,
-                                    'profile': bool(data.get('profile', False)),
-                                    'can_write': data.get('can_write', True), 'categories': data.get('categories')}
+                                    'profile': profile,
+                                    'can_write': policy[0], 'categories': policy[1]}
             return preview | {'preview_id': identifier}
         elif action == 'connect-apply':
             pending = previews.pop(data['preview_id'], None)

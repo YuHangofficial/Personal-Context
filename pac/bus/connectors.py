@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import time
 from pathlib import Path
 from urllib.parse import quote, urlparse, urljoin
@@ -38,6 +39,12 @@ class Page:
     cursor: dict = field(default_factory=dict)
     complete: bool = False
     status: str = 'ok'
+    #: True when the page enumerates the *entire* collection, so anything the
+    #: cache holds that this page does not list was really removed upstream and
+    #: may be tombstoned. Only inventory-style connectors (LocalDir) set this;
+    #: paginated platform connectors never claim it, because "not on this page"
+    #: does not mean "deleted" there.
+    inventory_complete: bool = False
 
 
 class WindowsVault:
@@ -155,8 +162,27 @@ class LocalDir:
 
     Scans *.md / *.markdown / *.txt recursively, skipping hidden directories,
     bounded by file count and per-file size. No network, no writes.
-    Known limitation (documented): files deleted on disk are not removed from
-    the cache by this first version; a removal sync is a later task.
+
+    Scope is the real directory the owner picked and nothing else:
+      * symbolic links and Windows directory junctions are never followed or
+        read (a junction inside the root can point anywhere, and `os.walk`
+        happily descends into it);
+      * every directory and file must additionally resolve, link-free, to a
+        path under the real root - defence in depth against any other alias;
+      * if the root itself has since become a link to somewhere else, the
+        stored authorization no longer describes where the files are, so the
+        collection is refused (`localdir_root_changed`) instead of followed.
+
+    The scan is a full inventory: the page marks `inventory_complete`, so a
+    successful sync also tombstones cached items that no longer exist on disk
+    (deleted, renamed, or moved out of the authorized root). A directory the
+    walk cannot read fails the sync closed (AccessDenied) rather than silently
+    producing a partial inventory that would look like mass deletion. A file
+    that cannot be read stays in the inventory with an `unreadable` marker and
+    no body, so it is neither deleted nor served with content this build could
+    not verify. If the root holds more than MAX_FILES eligible files the
+    collection is labelled `partial`, and the files past the cap are outside
+    the effective scope (not served) until the folder is under the cap again.
     """
     MAX_FILES = 1000
     MAX_FILE_BYTES = 2 * 1024 * 1024
@@ -171,42 +197,110 @@ class LocalDir:
             raise AccessDenied('localdir_root_must_be_absolute')
         if not self.root.is_dir():
             raise AccessDenied('localdir_root_missing')
+        # Sources.configure stores the already-resolved real path, so the stored
+        # path and its resolution are identical. If they differ now, the chosen
+        # folder was replaced by a link/junction after authorization.
+        self.real_root = os.path.realpath(self.root)
+        if os.path.normcase(self.real_root) != os.path.normcase(str(self.root)):
+            raise AccessDenied('localdir_root_changed')
+
+    @staticmethod
+    def _is_link(path):
+        """True for symlinks and Windows junctions (mount points); also when the
+        entry cannot be inspected, because an uninspectable entry is not
+        something we can prove stays inside the root.
+
+        OneDrive-style placeholder files carry other reparse tags and are
+        deliberately *not* treated as links.
+        """
+        try:
+            info = os.lstat(path)
+        except OSError:
+            return True
+        if stat.S_ISLNK(info.st_mode):
+            return True
+        return getattr(info, 'st_reparse_tag', 0) in (
+            getattr(stat, 'IO_REPARSE_TAG_SYMLINK', 0xA000000C),
+            getattr(stat, 'IO_REPARSE_TAG_MOUNT_POINT', 0xA0000003))
+
+    def _inside(self, path):
+        """True when `path` really lives under the real root, links resolved."""
+        real = os.path.normcase(os.path.realpath(path))
+        base = os.path.normcase(self.real_root)
+        try:
+            return os.path.commonpath([real, base]) == base
+        except ValueError:      # different drives
+            return False
 
     def diagnose(self, collection):
-        return {'status': 'ok', 'files': len(self._scan())}
+        found, truncated = self._scan()
+        return {'status': 'ok', 'files': len(found), 'truncated': truncated}
 
     def _scan(self):
+        """Return `(found, truncated)`; raises AccessDenied if the walk failed."""
         found = []
-        for dirpath, dirnames, filenames in os.walk(self.root):
-            dirnames[:] = [d for d in dirnames if not d.startswith('.')]
-            for name in filenames:
+        errors = []
+        truncated = False
+        for dirpath, dirnames, filenames in os.walk(self.root, onerror=errors.append):
+            kept = []
+            for name in sorted(dirnames):
+                if name.startswith('.'):
+                    continue
+                full = os.path.join(dirpath, name)
+                if self._is_link(full) or not self._inside(full):
+                    continue
+                kept.append(name)
+            dirnames[:] = kept
+            for name in sorted(filenames):
                 if not name.lower().endswith(self.SUFFIXES):
                     continue
                 path = Path(dirpath) / name
+                if self._is_link(path) or not self._inside(path):
+                    continue
                 try:
-                    stat = path.stat()
+                    info = path.stat()
                 except OSError:
                     continue
-                if stat.st_size > self.MAX_FILE_BYTES:
+                if info.st_size > self.MAX_FILE_BYTES:
                     continue
-                found.append((path, stat))
                 if len(found) >= self.MAX_FILES:
-                    return found
-        return found
+                    truncated = True
+                    break
+                found.append((path, info))
+            if truncated:
+                break
+        if errors:
+            # Fail closed: an unreadable subtree means this scan is not a
+            # complete inventory, and an incomplete inventory must never be
+            # mistaken for "everything else was deleted".
+            raise AccessDenied('localdir_unreadable')
+        return found, truncated
 
     def page(self, collection, cursor):
+        found, truncated = self._scan()
         records = []
-        for path, stat in self._scan():
+        for path, info in found:
             rel = path.relative_to(self.root).as_posix()
             try:
-                body = path.read_text(encoding='utf-8', errors='replace')[:self.MAX_FILE_BYTES]
+                occurred = datetime.fromtimestamp(info.st_mtime, timezone.utc).isoformat()
+            except (OverflowError, OSError, ValueError):
+                # An unusable timestamp must not fail the whole inventory: a
+                # failed sync would withdraw every file from reads.
+                occurred = None
+            record = {'native_id': rel, 'title': path.stem, 'kind': 'document',
+                      'occurred_at': occurred, 'updated_at': occurred,
+                      'url': path.as_uri()}
+            try:
+                record['body'] = path.read_text(encoding='utf-8',
+                                                errors='replace')[:self.MAX_FILE_BYTES]
             except OSError:
-                continue
-            occurred = datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat()
-            records.append({'native_id': rel, 'title': path.stem, 'body': body,
-                            'kind': 'document', 'occurred_at': occurred,
-                            'updated_at': occurred, 'url': path.as_uri()})
-        return Page(records=records, cursor={'done': True}, complete=True, status='ok')
+                # Still present in the inventory (so it is not tombstoned), but
+                # no content is served until a later sync can read it again.
+                record['body'] = ''
+                record['missing_reasons'] = ['unreadable']
+            records.append(record)
+        return Page(records=records, cursor={'done': True}, complete=True,
+                    status='partial' if truncated else 'ok', inventory_complete=True)
 
     def close(self):
         pass

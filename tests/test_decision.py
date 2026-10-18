@@ -17,6 +17,7 @@ from pac.service import Service
 from pac.sources import Sources
 from pac.store import Denied
 from pac.web import create_app
+from tests.grants import FULL
 
 
 def owner_fact(store, key='profile.skills', content='Synthetic Python learner', **extra):
@@ -53,7 +54,7 @@ def test_candidate_provenance_history_dispute_observation_and_expiry(tmp_path):
     observation = store.save(None, 'profile', [{
         'content': 'Synthetic passing thought', 'evidence': 'Synthetic note',
     }], 'owner-observation')['items'][0]
-    agent = store.connect_user('codex')
+    agent = store.connect_user('codex', **FULL)
     queued = store.save(agent['token'], 'profile', [{
         'fact_key': 'profile.skills', 'content': 'Unapproved expert claim',
         'evidence': 'Synthetic AI suggestion', 'supersedes': current['id'],
@@ -85,8 +86,8 @@ def test_preview_is_not_release_and_binds_exact_selection_mode_and_recipient(tmp
     decisions = DecisionService(store)
     one = owner_fact(store)
     two = owner_fact(store, 'profile.goals', 'Synthetic goal')
-    codex = store.connect_user('codex')
-    claude = store.connect_user('claude-code')
+    codex = store.connect_user('codex', **FULL)
+    claude = store.connect_user('claude-code', **FULL)
     decision = decisions.create('Choose a synthetic subject')['id']
     items = [*selected(two), *selected(one)]
     preview = decisions.preview(decision, items, 'agent', codex['id'])
@@ -121,8 +122,8 @@ def test_once_only_claim_identity_revocation_and_expiry(tmp_path):
     store = Store(tmp_path)
     decisions = DecisionService(store)
     fact = owner_fact(store)
-    codex = store.connect_user('codex')
-    claude = store.connect_user('claude-code')
+    codex = store.connect_user('codex', **FULL)
+    claude = store.connect_user('claude-code', **FULL)
     decision = decisions.create('Synthetic program choice')['id']
     issued = release(decisions, decision, selected(fact), 'agent', codex['id'])
     with pytest.raises(Denied):
@@ -162,7 +163,7 @@ def test_profile_access_category_and_source_rechecked_on_claim(tmp_path):
     store = Store(tmp_path)
     decisions = DecisionService(store)
     fact = owner_fact(store, 'profile.skills', 'Synthetic secret category detail')
-    narrow = store.connect_user('codex', categories=['profile.goals'])
+    narrow = store.connect_user('codex', categories=['profile.goals'], can_write=True)
     decision = decisions.create('Synthetic career question')['id']
     with pytest.raises(Denied, match='类别'):
         decisions.preview(decision, selected(fact), 'agent', narrow['id'])
@@ -207,7 +208,7 @@ def test_facts_and_client_changes_invalidate_unclaimed_packets(tmp_path):
     store = Store(tmp_path)
     decisions = DecisionService(store)
     fact = owner_fact(store)
-    agent = store.connect_user('codex')
+    agent = store.connect_user('codex', **FULL)
     decision = decisions.create('Synthetic next steps')['id']
     for mutate in ('reconfirm', 'dispute', 'expire', 'change-client-name', 'delete'):
         issued = release(decisions, decision, selected(fact), 'agent', agent['id'])
@@ -260,7 +261,7 @@ def test_source_revoke_waits_until_multi_fact_claim_finishes(tmp_path, monkeypat
                        references=[{'id': source_row['id'], 'version': source_row['version']}])
     second = owner_fact(store, 'profile.goals', 'Synthetic source-backed goal',
                         references=[{'id': source_row['id'], 'version': source_row['version']}])
-    agent = store.connect_user('codex')
+    agent = store.connect_user('codex', **FULL)
     sources.grant(agent['id'], imported, 'content')
     decision = decisions.create('Synthetic source authorization race')['id']
     issued = release(decisions, decision, [*selected(first), *selected(second)], 'agent', agent['id'])
@@ -324,7 +325,7 @@ def test_manual_delivery_records_are_not_memory_or_reclaimable(tmp_path):
     assert delivered['status'] == 'delivered'
     assert delivered['packet'] == preview['packet']
     assert json.loads(delivered['packet'])['delivery'] == {'mode': 'manual'}
-    recipient = store.connect_user('codex')
+    recipient = store.connect_user('codex', **FULL)
     with pytest.raises(Denied):
         decisions.claim(recipient['token'], delivered['share_id'])
     for kind, content in [('analysis', 'Synthetic AI analysis, unverified'),
@@ -376,14 +377,14 @@ def test_short_previews_selection_validation_and_deletion(tmp_path):
         for table in ('decision_shares', 'decision_share_items', 'decision_previews', 'decision_records'):
             assert db.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0] == 0
     with pytest.raises(Denied):
-        decisions.claim(store.connect_user('codex')['token'], issued['share_id'])
+        decisions.claim(store.connect_user('codex', **FULL)['token'], issued['share_id'])
     assert store.profile(None)['items'][0]['content'] == 'Synthetic Python learner'
 
 
 def test_owner_http_and_bearer_boundaries(tmp_path):
     store = Store(tmp_path)
     fact = owner_fact(store)
-    agent = store.connect_user('codex')
+    agent = store.connect_user('codex', **FULL)
     client = TestClient(create_app(tmp_path, 'synthetic-login', test_mode=True),
                         base_url='http://127.0.0.1:8798')
     assert client.get('/api/decisions').status_code == 401
@@ -439,7 +440,7 @@ def test_existing_v6_database_and_restored_archive_require_fresh_consent(tmp_pat
     with store.db() as db:
         assert not db.execute("SELECT name FROM sqlite_master WHERE name='decisions'").fetchone()
     decisions = DecisionService(store)
-    agent = store.connect_user('codex')
+    agent = store.connect_user('codex', **FULL)
     decision = decisions.create('Synthetic archival choice')['id']
     issued = release(decisions, decision, selected(fact), 'agent', agent['id'])
     decisions.record(decision, 'choice', 'Synthetic archival answer')
@@ -452,7 +453,7 @@ def test_existing_v6_database_and_restored_archive_require_fresh_consent(tmp_pat
     assert restored.profile(None)['items'][0]['content'] == 'Synthetic Python learner'
     with pytest.raises(Denied):
         restored_decisions.claim(agent['token'], issued['share_id'])
-    new_agent = restored.connect_user('codex')
+    new_agent = restored.connect_user('codex', **FULL)
     with pytest.raises(Denied):
         restored_decisions.claim(new_agent['token'], issued['share_id'])
     assert restored_decisions.list()['items'][0]['shares'][0]['status'] == 'invalidated'
@@ -493,7 +494,7 @@ def test_legacy_stored_packet_is_invalidated_on_upgrade(tmp_path):
     store = Store(tmp_path)
     decisions = DecisionService(store)
     fact = owner_fact(store)
-    agent = store.connect_user('codex')
+    agent = store.connect_user('codex', **FULL)
     decision = decisions.create('Synthetic legacy development share')['id']
     issued = release(decisions, decision, selected(fact), 'agent', agent['id'])
     with store.db() as db:
@@ -512,7 +513,7 @@ def test_two_concurrent_claims_cannot_both_deliver(tmp_path):
     store = Store(tmp_path)
     decisions = DecisionService(store)
     fact = owner_fact(store)
-    agent = store.connect_user('codex')
+    agent = store.connect_user('codex', **FULL)
     decision = decisions.create('Synthetic one-use question')['id']
     issued = release(decisions, decision, selected(fact), 'agent', agent['id'])
     def attempt(_):

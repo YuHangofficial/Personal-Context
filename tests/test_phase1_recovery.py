@@ -18,6 +18,7 @@ from pac.profile import Store
 from pac.sources import Sources
 from pac.store import PROFILE_KEYS
 from pac.transfer import backup, migrate_sources, restore
+from tests.grants import FULL
 
 
 @pytest.fixture
@@ -70,12 +71,12 @@ def test_migration_never_hands_old_grants_to_same_id_clients(tmp_path):
     source_store = Store(tmp_path / 'source')
     source_sources = Sources(source_store)
     imported = source_sources.import_content('旧导入', '旧内容')['source']
-    client = source_store.connect_user('codex', identifier=shared_client_id)
+    client = source_store.connect_user('codex', identifier=shared_client_id, **FULL)
     source_sources.grant(client['id'], imported, 'content')
 
     target = Store(tmp_path / 'target')
     # A restored-from-backup target can contain a client with the same id.
-    target.connect_user('codex', identifier=shared_client_id)
+    target.connect_user('codex', identifier=shared_client_id, **FULL)
 
     result = migrate_sources(target, str(tmp_path / 'source'), [imported])
     # One grant covers read/search/changes, so three rows are skipped.
@@ -91,7 +92,7 @@ def test_migration_still_copies_grants_for_unknown_clients(tmp_path):
     source_store = Store(tmp_path / 'source2')
     source_sources = Sources(source_store)
     imported = source_sources.import_content('旧导入二', '旧内容二')['source']
-    source_store.connect_user('codex', identifier='22222222-2222-2222-2222-222222222222')
+    source_store.connect_user('codex', identifier='22222222-2222-2222-2222-222222222222', **FULL)
     source_sources.grant('22222222-2222-2222-2222-222222222222', imported, 'content')
 
     target = Store(tmp_path / 'target2')

@@ -55,8 +55,9 @@ MCP 与 POST /agent/{method} 调用同一 Service。REST 需独立 Bearer 凭据
 
 | 请求 | 请求体或查询 | 返回/用途 |
 |---|---|---|
-| `GET /api/access` | 无 | 每个客户端（含项目级）的 `policy`（类别+写权限；旧连接缺行时带 `legacy_fallback:true`，UI 必须如实提示）、`denied_items`（条目级禁止）、`sources`（来源授权）与全部 `categories`。仅供 Owner。 |
-| `POST /api/action/client-policy-update` | `{"client","can_write":bool,"categories":[...]}` | 更新该 AI 的类别与写权限；每次变更写 `config_audit`；缺行旧连接由此获得显式策略行（显式 owner 决定，非默认拒绝迁移）。 |
+| `GET /api/access` | 无 | 每个客户端（含项目级）的 `policy`（类别+写权限；缺行的连接带 `legacy_fallback:true` 和「无类别、不可写」的拒绝形状（后端对缺行同样是拒绝），UI 必须如实提示）、`denied_items`（条目级禁止）、`sources`（来源授权）与全部 `categories`。仅供 Owner。 |
+| `POST /api/action/client-policy-update` | `{"client","categories":[...],"can_write"?:bool}` | 更新该 AI 的类别与写权限；每次变更写 `config_audit`；`can_write` 省略 = 保持已存储的选择（缺行的旧连接为只读），省略永远不会开启写入；缺行连接由此获得显式策略行（显式 owner 决定）。 |
+| `POST /api/action/connect-preview` | `{"client","categories":[...],"can_write"?:bool, ...}` | 需要画像权限的连接（用户级，或项目级且 `profile:true`）必须明确给出 `categories`，`can_write` 缺省为 false；缺少授权证据返回 400，不生成预览。仅项目、不带画像的连接不需要。 |
 | `POST /api/action/collection-prompt` | `{"mode":"manual"\|"scheduled","client":"codex"\|"claude-code"\|"generic","window_hours":1..720}` | 返回采集提示词文本（复用 `pac/collection.py`）。定时方式只是提示词，本版本不执行无人值守调度。 |
 | `POST /api/action/memory-report-import` | `{"text":"<报告 JSON 字符串>"}` | 与 MCP 提交同一条校验/去重/审核管线（`queue_memory_report`），进入待审核队列；格式正确不等于事实准确。 |
 

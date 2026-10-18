@@ -4,11 +4,12 @@ from datetime import datetime,timezone,timedelta
 import pytest
 from fastapi.testclient import TestClient
 from pac.profile import Store
-from pac.store import Denied
+from pac.store import Denied, PROFILE_KEYS
 from pac.sources import Sources
 from pac.service import Service
 from pac.web import create_app
 from pac import transfer
+from tests.grants import FULL
 
 def approve_all(store):
     """Approve every queued proposal.
@@ -35,13 +36,13 @@ def test_one_user_connection_per_agent_under_concurrency(tmp_path):
 
 def attempt_connect(store):
     try:
-        store.connect_user('codex')
+        store.connect_user('codex', **FULL)
         return 'connected'
     except ValueError:
         return 'already_connected'
 
 def test_two_agents_correction_and_review_state(tmp_path):
-    s=Store(tmp_path);a=s.connect_user('codex')['token'];b=s.connect_user('claude-code')['token']
+    s=Store(tmp_path);a=s.connect_user('codex', **FULL)['token'];b=s.connect_user('claude-code', **FULL)['token']
     assert s.update_status(a)['last_status']=='never_called'
     x=s.save(a,'profile',[entry()],'a');assert x['status']=='pending'
     assert s.save(a,'profile',[entry()],'a')==x
@@ -62,7 +63,7 @@ def test_two_agents_correction_and_review_state(tmp_path):
     with pytest.raises(Denied):s.profile(b)
 
 def test_rules_temporary_expiry_readonly_and_delete(tmp_path):
-    s=Store(tmp_path);a=s.connect_user('codex')['token']
+    s=Store(tmp_path);a=s.connect_user('codex', **FULL)['token']
     with pytest.raises(ValueError):s.save(a,'profile',[entry(temporary=True)],'temp')
     assert s.update_status(a)['last_status']=='failed'
     s.save(a,'profile',[entry('profile.current_needs','Exam tomorrow',expires_at=(datetime.now(timezone.utc)-timedelta(days=1)).isoformat())],'expired')
@@ -72,11 +73,11 @@ def test_rules_temporary_expiry_readonly_and_delete(tmp_path):
     assert s.save(a,'profile',[entry('profile.current_needs','Exam tomorrow',expires_at='2020-01-01T00:00:00+00:00')],'other')['status']=='pending'
     s.block(category='profile.skills')
     with pytest.raises(ValueError):s.save(a,'profile',[entry()],'blocked')
-    b=s.connect_user('claude-code',False)['token']
+    b=s.connect_user('claude-code',False, categories=sorted(PROFILE_KEYS))['token']
     with pytest.raises(Denied):s.save(b,'profile',[entry('profile.occupation','Engineer')],'readonly')
 
 def test_source_inheritance_and_revocation(tmp_path):
-    s=Store(tmp_path);a=s.connect_user('codex');b=s.connect_user('claude-code');src=Sources(s)
+    s=Store(tmp_path);a=s.connect_user('codex', **FULL);b=s.connect_user('claude-code', **FULL);src=Sources(s)
     imported=src.import_content('Synthetic import','I work in hardware')['source']
     src.grant(a['id'],imported,'content')
     rows=s.bus.search(a['id'],include_body=False)['results'];assert len(rows)==1
@@ -93,7 +94,7 @@ def test_source_inheritance_and_revocation(tmp_path):
     assert s.profile(b['token'])['revision']==rev
 
 def test_concurrency_keeps_complementary_information(tmp_path):
-    s=Store(tmp_path);a=s.connect_user('codex')['token'];b=s.connect_user('claude-code')['token']
+    s=Store(tmp_path);a=s.connect_user('codex', **FULL)['token'];b=s.connect_user('claude-code', **FULL)['token']
     with ThreadPoolExecutor(2) as pool:
         jobs=[pool.submit(s.save,t,'profile',[entry(k,v)],v) for t,k,v in [(a,'profile.skills','Python'),(b,'profile.occupation','Student')]]
         assert all(j.result()['status']=='pending' for j in jobs)
@@ -101,7 +102,7 @@ def test_concurrency_keeps_complementary_information(tmp_path):
     assert len(s.profile(a)['items'])==2
 
 def test_rest_auth_and_same_contract(tmp_path):
-    s=Store(tmp_path);token=s.connect_user('codex')['token'];c=TestClient(create_app(tmp_path,'owner'),base_url='http://127.0.0.1:8798')
+    s=Store(tmp_path);token=s.connect_user('codex', **FULL)['token'];c=TestClient(create_app(tmp_path,'owner'),base_url='http://127.0.0.1:8798')
     assert c.post('/agent/context_get_profile',json={}).status_code==401
     h={'Authorization':'Bearer '+token}
     assert c.post('/agent/context_get_profile',json={},headers=h).status_code==200
@@ -114,7 +115,7 @@ def test_rest_auth_and_same_contract(tmp_path):
     assert Service(tmp_path).call(token,'context_get_profile')['items'][0]['content']=='Learning Python'
 
 def test_backup_restore_and_selected_migration(tmp_path):
-    s=Store(tmp_path/'original');a=s.connect_user('codex');s.save(a['token'],'profile',[entry()],'first')
+    s=Store(tmp_path/'original');a=s.connect_user('codex', **FULL);s.save(a['token'],'profile',[entry()],'first')
     approve_all(s)                      # V5: an AI write waits for the owner
     imported=Sources(s).import_content('Import','Some text')['source']
     Sources(s).grant(a['id'],imported,'content')
@@ -132,7 +133,7 @@ def test_backup_restore_and_selected_migration(tmp_path):
     with pytest.raises(ValueError):transfer.restore(path,tmp_path/'restored')
 
 def test_pending_blocked_review_and_deleted_retry(tmp_path):
-    s=Store(tmp_path);a=s.connect_user('codex')['token']
+    s=Store(tmp_path);a=s.connect_user('codex', **FULL)['token']
     r=s.save(a,'profile',[entry(inferred=True)],'pending')
     s.block(category='profile.skills')
     with pytest.raises(ValueError):s.review(r['batch_id'],0,True)
@@ -147,7 +148,7 @@ def test_pending_blocked_review_and_deleted_retry(tmp_path):
     assert not s.profile(a)['items']
 
 def test_needs_retry_and_category_no_free_text_leak(tmp_path):
-    s=Store(tmp_path);a=s.connect_user('codex')['token'];b=s.connect_user('claude-code',categories=['profile.preferred_name'])['token']
+    s=Store(tmp_path);a=s.connect_user('codex', **FULL)['token'];b=s.connect_user('claude-code',categories=['profile.preferred_name'], can_write=True)['token']
     e=entry('profile.current_needs','Prepare for exam')
     r=s.save(a,'profile',[e],'need')
     assert s.save(a,'profile',[e],'need')==r

@@ -6,6 +6,7 @@ import sqlite3
 from datetime import datetime, timezone, timedelta
 from .connections import file_identity
 from .store import Store as LegacyStore, Denied, PROFILE_KEYS, encode, now, uid
+from .store import backfill_default_deny_policy
 from .bus.store import Store as BusStore
 
 #: Fields this layer understands but the legacy store does not. They are stripped
@@ -16,6 +17,26 @@ from .bus.store import Store as BusStore
 #: profile memories this fact is tied to.
 EXTRA = {'references','observed_at','expires_at','temporary','basis','removal',
          'category','tags','valid_from','related'}
+
+def explicit_policy(can_write, categories):
+    """Validate the authorization evidence a new profile connection must carry.
+
+    There is no default grant. `categories` must be named (a non-empty subset of
+    the profile categories) and `can_write` must be a real boolean - a caller
+    that only wants to read passes False. Anything else is refused rather than
+    widened to "everything", so an omitted field can never become full access.
+    Returns the normalized `(can_write, sorted categories)`.
+    """
+    if type(can_write) is not bool:
+        raise ValueError('写入权限必须为是或否')
+    if not isinstance(categories, (list, tuple, set, frozenset)) or not all(
+            isinstance(c, str) for c in categories):
+        raise ValueError('请选择允许了解的信息类别')
+    categories = sorted(set(categories))
+    if not categories or set(categories) - PROFILE_KEYS:
+        raise ValueError('请选择允许了解的信息类别')
+    return can_write, categories
+
 
 class Store(LegacyStore):
     def __init__(self, root):
@@ -36,18 +57,23 @@ class Store(LegacyStore):
                                ('read_in_round', 'INTEGER')):
                 if name not in columns:
                     db.execute(f'ALTER TABLE verify_state ADD COLUMN {name} {kind}')
+            # Continuous default-deny invariant: any policy-less profile client
+            # (legacy upgrade, crash residue, old backup) is denied again on
+            # every open, with an audit row. No policy-less client ever reads.
+            backfill_default_deny_policy(db)
 
-    def connect_user(self, name, can_write=True, categories=None, identifier=None, token=None, project=None):
+    def connect_user(self, name, can_write=False, categories=None, identifier=None, token=None, project=None):
         """Create a profile connection and its policy in one transaction.
 
-        `_policy` falls back to full access for pre-policy rows created by
-        older builds. That fallback stays for compatibility, so a connection
-        this build creates must never be policy-less: a crash or a rejected
-        write must leave no client at all, not a fully-trusted one.
+        The policy *is* the authorization, so the caller must state it
+        (`explicit_policy`): omitted categories are a refusal - never
+        "everything" - and write access is off unless `can_write=True` is
+        passed. `_policy` denies a missing row (default-deny, migration 4), so a
+        connection this build creates must also never be policy-less: a crash or
+        a rejected write must leave no client at all, not a denied one that the
+        owner has to repair.
         """
-        categories = sorted(PROFILE_KEYS if categories is None else set(categories))
-        if not categories or set(categories)-PROFILE_KEYS or type(can_write) is not bool:
-            raise ValueError('请选择允许了解的信息类别')
+        can_write, categories = explicit_policy(can_write, categories)
         if name not in ('codex', 'claude-code'):
             raise ValueError('首版支持 Codex 和 Claude Code')
         identifier, token = identifier or uid(), token or 'pcp_' + secrets.token_urlsafe(32)
@@ -72,8 +98,12 @@ class Store(LegacyStore):
         return {'id': identifier, 'token': token}
 
     def _policy(self, db, actor):
+        # Default-deny: no row means no authorization. Migration 4 backfills
+        # explicit deny rows for policy-less legacy clients, and this fallback
+        # guards any row the migration could not see - the owner repairs such
+        # a client with scripts/repair_client_policy.py, never automatically.
         r=db.execute('SELECT * FROM client_policy WHERE client=?',(actor['id'],)).fetchone()
-        return dict(r) if r else {'can_write':True,'categories':encode(sorted(PROFILE_KEYS))}
+        return dict(r) if r else {'can_write':False,'categories':encode([])}
 
     def stage_config_write(self, client, target, backup_id, identity):
         """Bind the backup to this connection and record the staged file before publishing it."""
@@ -184,7 +214,20 @@ class Store(LegacyStore):
         if (row['fact_key'] and row['fact_key'] not in categories) or (not row['fact_key'] and categories!=PROFILE_KEYS): return False
         # A local note is never handed to an AI, whatever categories it is allowed.
         if not row['fact_key'] and self._owner_note(db,row['id']): return False
-        return all(self.bus.allowed(actor['id'],r['source'],r['collection']) for r in self._meta(db,row).get('references',[]))
+        return all(self._reference_readable(actor['id'],r) for r in self._meta(db,row).get('references',[]))
+
+    def _reference_readable(self, client, ref):
+        """May this client still be shown what a memory learned from `ref`?
+
+        Two things must both hold: the client's grant on the cited collection is
+        intact (a confirmed memory never outlives the secrecy of its source),
+        and the cited item still exists upstream. A file that was deleted or
+        moved out of the authorized folder withdraws what was derived from it
+        from every AI; the owner keeps the entry and decides what to do with
+        it. Anything that cannot be checked counts as not readable.
+        """
+        return bool(self.bus.allowed(client,ref.get('source'),ref.get('collection'))
+                    and self.bus.item_active(ref.get('id')))
 
     def _validate(self, entries, scope):
         if not isinstance(entries,list): raise ValueError('条目须为列表')
@@ -251,7 +294,7 @@ class Store(LegacyStore):
                         if not isinstance(ref,dict) or not ref.get('id') or not ref.get('version'): raise ValueError('来源引用需要 ID 和版本')
                         if actor_id=='owner':
                             with self.bus.db() as b: r=b.execute('SELECT * FROM items WHERE id=?',(ref['id'],)).fetchone()
-                            if not r: raise ValueError('来源不可用')
+                            if not r or r['visibility']!='active': raise ValueError('来源不可用')
                         else: r=self.bus.get(actor_id,ref['id'])
                         if r['version']!=ref['version']: raise ValueError('来源已变化，请重新读取')
                     for r in x.get('related',[]):
@@ -302,8 +345,8 @@ class Store(LegacyStore):
             refs=meta.get('references',[])
             for ref in x.get('references',[]):
                 with self.bus.db() as b:
-                    r=b.execute('SELECT source,collection,version FROM items WHERE id=?',(ref['id'],)).fetchone()
-                if not r or r['version']!=ref['version']: raise ValueError('来源已变化，请重新读取后提交')
+                    r=b.execute('SELECT source,collection,version,visibility FROM items WHERE id=?',(ref['id'],)).fetchone()
+                if not r or r['version']!=ref['version'] or r['visibility']!='active': raise ValueError('来源已变化，请重新读取后提交')
                 if actor!='owner' and not self.bus.allowed(actor,r['source'],r['collection']): raise Denied('来源授权已撤销')
                 refs.append({'id':ref['id'],'version':ref['version'],'source':r['source'],'collection':r['collection']})
             # Related memories are re-checked here too: a batch can wait in the
@@ -410,14 +453,18 @@ class Store(LegacyStore):
                 'SELECT d.client,d.item_id,c.name AS client_name FROM entry_deny d '
                 'LEFT JOIN clients c ON c.id=d.client ORDER BY d.client,d.item_id')]
 
-    def update_client_policy(self, client, can_write, categories):
+    def update_client_policy(self, client, can_write=None, categories=None):
         """Owner-editable per-client policy; every change is audited.
 
         A policy-less client (legacy row) receives an explicit row here - that
         is an explicit owner decision, separate from the pending default-deny
         migration, and never silently grants anything the owner did not check.
+        `can_write` omitted means "leave the stored choice alone": it never
+        turns write access on, and never silently takes away what the owner
+        already granted. A client with no stored policy has never been allowed
+        to write, so omitted resolves to read-only there.
         """
-        if type(can_write) is not bool:
+        if can_write is not None and type(can_write) is not bool:
             raise ValueError('写入权限必须为是或否')
         categories = sorted(set(categories or []))
         if not categories or set(categories) - PROFILE_KEYS:
@@ -429,6 +476,10 @@ class Store(LegacyStore):
                 raise ValueError('连接不存在或已撤销')
             if not row['profile']:
                 raise ValueError('此连接没有画像权限')
+            if can_write is None:
+                stored = db.execute('SELECT can_write FROM client_policy WHERE client=?',
+                                    (client,)).fetchone()
+                can_write = bool(stored and stored['can_write'])
             db.execute('INSERT INTO client_policy VALUES(?,?,?) '
                        'ON CONFLICT(client) DO UPDATE SET can_write=excluded.can_write,'
                        'categories=excluded.categories',
@@ -441,9 +492,10 @@ class Store(LegacyStore):
     def access_overview(self):
         """Everything the access UI needs: clients, policies, denies, grants.
 
-        Policies missing a row are reported with `legacy_fallback: True` so the
-        UI can say "旧连接：未单独设置过权限（兼容为全部可读）" until the
-        default-deny migration is approved - it never hides that fact.
+        Policies missing a row are reported with `legacy_fallback: True` and a
+        deny-shaped default so the UI can say "旧连接：没有单独设置过权限，
+        当前默认拒绝" - a policy-less row is denied by the backend too, and
+        this view must never show more access than the backend grants.
         """
         with self.db() as db:
             policies = {r['client']: {'can_write': bool(r['can_write']),
@@ -458,7 +510,7 @@ class Store(LegacyStore):
                                   'created_at,last_read_at,last_saved_at FROM clients'):
                 client = dict(row)
                 client['policy'] = policies.get(client['id'], {
-                    'can_write': True, 'categories': sorted(PROFILE_KEYS),
+                    'can_write': False, 'categories': [],
                     'legacy_fallback': True})
                 client['denied_items'] = denies.get(client['id'], [])
                 clients.append(client)

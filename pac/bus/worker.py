@@ -38,7 +38,8 @@ def step(store=None,vault=None,source=None):
     try:
         reader=connector(store,job['source'],vault)
         page=reader.page(json.loads(job['collection_config']),json.loads(job['cursor']))
-        store.commit_page(job,page.records,page.cursor,page.complete,page.status)
+        store.commit_page(job,page.records,page.cursor,page.complete,page.status,
+                          inventory_complete=page.inventory_complete)
         return {'worked':True,'source':job['source'],'collection':job['collection'],
                 'saved':len(page.records),'complete':page.complete}
     except AccessDenied as exc:
@@ -49,7 +50,11 @@ def step(store=None,vault=None,source=None):
         return {'worked':True,'status':'retry_scheduled','source':job['source']}
     except Exception as exc:
         # Never log upstream response bodies, tokens, email text or exception messages.
-        store.fail(job,'sync_error_'+type(exc).__name__)
+        # A local folder is revocation-sensitive: without a successful scan its
+        # cache cannot be proven to match the disk, so the collection is withdrawn
+        # from reads until a later sync succeeds. Platform caches keep serving,
+        # labelled stale, as before.
+        store.fail(job,'sync_error_'+type(exc).__name__,suspend=job['kind']=='localdir')
         return {'worked':True,'status':'retry_scheduled','error_type':type(exc).__name__,'source':job['source']}
     finally:
         finished.set()

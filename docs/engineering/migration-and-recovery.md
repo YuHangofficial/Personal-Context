@@ -10,8 +10,17 @@
 - 迁移 2：`clients.last_read_at/last_saved_at`、`memory.reviewed_at` 补列
   （逐列守卫，中断后重跑收敛）。
 - 迁移 3：`entry_deny` 条目级禁止表。
+- 迁移 4（PAC-G01）：为每个缺少 `client_policy` 的画像连接补一行显式拒绝
+  `(can_write=0, categories=[])` 并写 `policy:backfilled-deny` 审计；幂等，每次打开存储
+  也会再执行一遍同样的回填。详见 `policy-migration-plan.md`。
 - 更高版本库拒绝打开、不做任何改动；迁移失败整体回滚（SQLite DDL 事务性）。
-- 测试：`tests/test_phase1_migrations.py`。
+- **升级前快照**：当数据库已有较旧的 schema 版本时，升级之前先用 SQLite 在线备份在同一目录
+  留下 `memory.sqlite3.pre-schema-<N>-<时间>.bak`；新建库或已是最新版本的库不留快照。
+  快照做不出来（磁盘满、目录只读）则拒绝升级，库原样不动——没有退路就不升级。
+- **回退办法**：退出应用 → 用快照文件替换 `memory.sqlite3`（同时删除旁边的
+  `memory.sqlite3-wal` / `-shm`）→ 用旧版本启动。旧版本不认识 schema 4 的库，所以回退只能靠快照。
+  快照里是升级前的完整数据，与数据库一样敏感；确认不再需要后可自行删除。
+- 测试：`tests/test_phase1_migrations.py`、`tests/test_g01_default_deny.py`（幂等、失败回滚、快照）。
 
 ## 2. 备份（transfer.backup）
 

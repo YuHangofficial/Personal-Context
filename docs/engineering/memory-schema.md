@@ -25,7 +25,7 @@ entry_deny(client, item_id)  PRIMARY KEY(client,item_id)       -- 条目级读�
 profile_meta(id, version, metadata)                            -- 画像元数据（JSON）
 recording_rules(id, category, keyword)                         -- 不记录规则
 review_state(client, last_checked_at, last_status, last_attempt_at)
-client_policy(client, can_write, categories)                   -- 类别 × 写权限
+client_policy(client, can_write, categories)                   -- 类别 × 写权限；缺行 = 拒绝（schema 4 起每个画像连接都有显式行）
 access_log(id, at, client, operation, requested, allowed, detail)  -- Agent 调用审计
 ```
 
@@ -77,4 +77,6 @@ access_log(id, at, client, operation, requested, allowed, detail)  -- Agent 调�
 
 - 未知更高版本 → `ValueError('Unsupported memory database schema')`，数据不动。
 - 每次打开重放 `schema_version` 中缺失的迁移；每条迁移自身幂等（列/表守卫）。
+- 当前最新版本为 4：迁移 4 回填显式拒绝策略行；升级前自动留快照（见
+  `migration-and-recovery.md`）。
 - 测试：`tests/test_phase1_migrations.py`（T36/T37/T39/T40 相关场景）。

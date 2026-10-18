@@ -19,6 +19,7 @@ from fastapi.testclient import TestClient
 from pac.profile import Store
 from pac.store import PROFILE_KEYS, Denied
 from pac.web import create_app
+from tests.grants import FULL
 
 
 @pytest.fixture
@@ -104,25 +105,41 @@ def test_a_crash_between_client_and_policy_creation_leaves_nothing(store, monkey
 
     monkeypatch.setattr(Store, '_config_audit', flaky)
     with pytest.raises(RuntimeError, match='断电'):
-        store.connect_user('codex')
+        store.connect_user('codex', **FULL)
     assert store.clients() == []
     with store.db() as db:
         assert db.execute('SELECT count(*) FROM client_policy').fetchone()[0] == 0
 
 
 def test_a_profile_connection_always_has_an_explicit_policy(store):
-    """A2-1: 任何 profile 连接（含 legacy connect）都必须携带显式策略行。
+    """A2-1 / G01: 任何 profile 连接（含 legacy connect）都必须携带显式策略行，
+    并且这条策略不能是隐式的全量授权。
 
-    The fallback in `_policy` stays for pre-policy rows created by older builds,
-    but this build must never *create* a new one.
+    This test used to pin the opposite: a legacy `connect(profile=True)` was
+    handed a full-access policy because the old `_policy` fallback was "allow
+    everything". The legacy flag carries no category or write evidence, so it
+    now creates an explicit deny-all row (never policy-less, never full), and
+    only the owner's audited `update_client_policy` opens anything.
     """
+    owner_save(store, {'fact_key': 'profile.goals', 'content': '读研', 'evidence': 'e'}, 'legacy-1')
     connection = store.connect('codex', profile=True)
     with store.db() as db:
         row = db.execute('SELECT can_write,categories FROM client_policy WHERE client=?',
                          (connection['id'],)).fetchone()
-    assert row is not None
-    assert json.loads(row['categories']) == sorted(PROFILE_KEYS)
-    assert row['can_write'] == 1
+    assert row is not None                              # explicit, never policy-less
+    assert json.loads(row['categories']) == []          # no category granted
+    assert row['can_write'] == 0                        # and no write
+    caps = store.capabilities(connection['token'])
+    assert caps['categories'] == [] and caps['can_write'] is False
+    assert store.profile(connection['token'])['items'] == []
+    with pytest.raises(Denied):
+        store.save(connection['token'], 'profile',
+                   [{'fact_key': 'profile.goals', 'content': 'x', 'evidence': 'e'}], 'legacy-2')
+    assert any(e['operation'] == 'client:policy' and e['target'] == connection['id']
+               for e in store.config_audit())
+    # The owner's explicit, audited choice is what opens access.
+    store.update_client_policy(connection['id'], False, ['profile.goals'])
+    assert [i['content'] for i in store.profile(connection['token'])['items']] == ['读研']
 
 
 # --------------------------------------------------------------------------- #
@@ -172,7 +189,7 @@ def test_search_and_metadata_do_not_infer_withheld_content(store):
 
 def test_revocation_is_immediate_and_the_old_token_cannot_impersonate(store):
     """A2: 撤权立即生效；旧 token 不能冒充新连接；预览拒绝已撤销客户端。"""
-    client = store.connect_user('codex')
+    client = store.connect_user('codex', **FULL)
     owner_save(store, {'fact_key': 'profile.goals', 'content': '读研', 'evidence': 'e'}, 'sec-3')
     assert store.profile(client['token'], max_chars=48000)['items']
     store.revoke(client['id'])
@@ -183,7 +200,7 @@ def test_revocation_is_immediate_and_the_old_token_cannot_impersonate(store):
     with pytest.raises(ValueError, match='撤销'):
         store.preview(client['id'])
     # 重连产生新凭据；旧 token 依旧无效，新 token 才有效
-    fresh = store.connect_user('codex')
+    fresh = store.connect_user('codex', **FULL)
     assert fresh['token'] != client['token']
     with pytest.raises(Denied):
         store.profile(client['token'])
@@ -203,7 +220,7 @@ def test_no_owner_operation_is_reachable_through_the_agent_surface(store):
                      'connect_user', 'feedback', 'projects', 'create_project',
                      'archive', 'associate', 'locate'}
     assert not (set(ACCEPTED) & owner_methods)
-    client = store.connect_user('codex')
+    client = store.connect_user('codex', **FULL)
     service = Service(store.root)
     for method in ('pending', 'review', 'delete', 'preview', 'block', 'revoke', 'export', 'backup'):
         with pytest.raises(ValueError, match='Unknown Agent operation'):
@@ -224,7 +241,7 @@ def test_no_owner_operation_is_reachable_through_the_agent_surface(store):
 # --------------------------------------------------------------------------- #
 
 def test_malformed_extra_fields_are_refused_without_any_data_change(store):
-    client = store.connect_user('codex')
+    client = store.connect_user('codex', **FULL)
 
     def counts():
         with store.db() as db:
@@ -251,7 +268,7 @@ def test_malformed_extra_fields_are_refused_without_any_data_change(store):
 
 
 def test_review_argument_garbage_changes_nothing(store):
-    client = store.connect_user('codex')
+    client = store.connect_user('codex', **FULL)
     owner_save(store, {'fact_key': 'profile.goals', 'content': '原值', 'evidence': 'e'}, 'sec-8a')
     store.save(client['token'], 'profile',
                [{'fact_key': 'profile.goals', 'content': '新值', 'evidence': 'e'}], 'sec-8b')
@@ -274,7 +291,7 @@ def test_lone_surrogates_are_refused_as_invalid_input_without_data_change(store)
     UnicodeEncodeError while binding parameters, and surfaced as an ugly
     codec message at the transport edge.
     """
-    client = store.connect_user('codex')
+    client = store.connect_user('codex', **FULL)
     with pytest.raises(ValueError, match='无法编码'):
         store.save(client['token'], 'profile', [{'content': 'bad\ud800x', 'evidence': 'e'}], 'sec-9')
     with store.db() as db:

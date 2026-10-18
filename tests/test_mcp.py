@@ -7,6 +7,7 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from pac.profile import Store
 from pac.decision import DecisionService
+from tests.grants import FULL
 
 
 def tool_payload(result):
@@ -26,7 +27,7 @@ def test_two_stdio_principals(tmp_path):
     async def scenario():
         root = tmp_path/'data'
         store = Store(root)
-        creds = [store.connect_user('codex'),store.connect_user('claude-code')]
+        creds = [store.connect_user('codex', **FULL),store.connect_user('claude-code', **FULL)]
         for i, credential in enumerate(creds):
             key = tmp_path/f'key-{i}.key'
             key.write_text(credential['token'], encoding='utf-8')
@@ -61,8 +62,8 @@ def test_decision_packet_one_use_over_real_stdio(tmp_path):
         'fact_key': 'profile.skills', 'content': 'Synthetic decision skill',
         'evidence': 'Fictional owner confirmation',
     }], 'decision-mcp-fixture')['items'][0]
-    target = store.connect_user('codex')
-    other = store.connect_user('claude-code')
+    target = store.connect_user('codex', **FULL)
+    other = store.connect_user('claude-code', **FULL)
     decisions = DecisionService(store)
     decision = decisions.create('Synthetic choice of study subject')['id']
     items = [{'id': fact['id'], 'version': fact['version']}]

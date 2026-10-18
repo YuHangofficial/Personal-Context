@@ -13,8 +13,14 @@ class Sources:
     def configure(self, kind, label, ranges, credential, email='', module='docx'):
         if kind == 'localdir':
             # 用户显式选择的本地知识库目录：只读、有界、不跟随隐藏目录。
-            root = Path(str(ranges or '')).expanduser().resolve()
-            if not os.path.isabs(str(root)) or not root.is_dir():
+            chosen = Path(str(ranges or '')).expanduser()
+            # Judge what the owner typed *before* resolving it: resolve() would
+            # silently anchor a relative path to whatever directory the server
+            # happens to run in, authorizing a folder nobody chose.
+            if not chosen.is_absolute():
+                raise ValueError('请填写一个存在的本地文件夹的完整路径')
+            root = chosen.resolve()
+            if not root.is_dir():
                 raise ValueError('请填写一个存在的本地文件夹的完整路径')
             identifier = 'local-' + uuid.uuid4().hex[:12]
             self.bus.configure(identifier, 'localdir', label.strip() or '本地知识库',

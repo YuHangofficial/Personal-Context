@@ -12,6 +12,7 @@ import pytest
 
 from pac.profile import Store
 from pac.store import PROFILE_KEYS
+from tests.grants import FULL
 
 
 @pytest.fixture
@@ -61,7 +62,7 @@ def test_rules_block_audit_records_the_rule_not_the_memory(store):
     """A3: rules:block 的审计记录配置本身（关键词），绝不记录被拦截的记忆正文。"""
     from pac.service import Service
     store.block(keyword='合成敏感词-9988')
-    client = store.connect_user('codex')
+    client = store.connect_user('codex', **FULL)
     service = Service(store.root)
     memory_text = '包含合成敏感词-9988的目标'
     with pytest.raises(ValueError, match='不记录'):
@@ -86,7 +87,7 @@ def test_ai_requested_and_owner_deletion_share_the_same_privacy_semantics(store)
     ai_deleted = owner_save(store, {'fact_key': 'profile.interests',
                                     'content': '爱好B', 'evidence': 'e'}, 'lc-4b')
     store.delete(owner_deleted['id'])
-    client = store.connect_user('codex')
+    client = store.connect_user('codex', **FULL)
     view = store.profile(client['token'], max_chars=48000)
     target = next(x for x in view['items'] if x['fact_key'] == 'profile.interests')
     store.request_removal(client['token'], target['id'], '不再准确',

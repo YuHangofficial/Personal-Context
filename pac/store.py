@@ -7,7 +7,7 @@ import re
 import secrets
 import sqlite3
 import uuid
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -74,7 +74,50 @@ _BASELINE_STATEMENTS = (
 
 #: The highest schema version this build can open. A database stamped with a
 #: higher version is refused rather than guessed at.
-LATEST_SCHEMA = 3
+LATEST_SCHEMA = 4
+
+
+def snapshot_before_upgrade(path):
+    """Keep a restorable copy of the database before a pending schema upgrade.
+
+    An upgrade runs as one transaction, so a failed one leaves the old schema
+    exactly as it was; a *successful* one cannot be undone in place, because
+    older builds refuse a newer schema. Rolling back therefore means putting
+    the copy back, and the copy has to exist before the first byte changes.
+
+    It is taken only when the file already holds a schema older than
+    LATEST_SCHEMA - a new or current database gets none - with SQLite's online
+    backup, which is consistent with the WAL. Every upgrade writes its own
+    timestamped file, so an older snapshot is never replaced by a later one.
+    If the copy cannot be made the upgrade is refused and the database is left
+    untouched: no migration without a way back.
+    """
+    path = Path(path)
+    with closing(sqlite3.connect(path, timeout=15)) as probe:
+        tables = {r[0] for r in probe.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if 'schema_version' in tables:
+            current = probe.execute('SELECT max(version) FROM schema_version').fetchone()[0]
+        elif tables & {'memory', 'clients'}:
+            current = 1                 # pre-versioning database: baseline schema
+        else:
+            return None                 # brand-new file: nothing to protect
+    if current is None or current >= LATEST_SCHEMA:
+        return None
+    stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
+    target = path.with_name(f'{path.name}.pre-schema-{LATEST_SCHEMA}-{stamp}.bak')
+    created = not target.exists()
+    try:
+        with closing(sqlite3.connect(path, timeout=15)) as source, closing(sqlite3.connect(target)) as copy:
+            source.backup(copy)
+    except (OSError, sqlite3.Error) as exc:
+        if created:                     # never remove a file this call did not create
+            try:
+                target.unlink(missing_ok=True)
+            except OSError:
+                pass                    # cleanup must not mask the real failure
+        raise RuntimeError('升级前无法备份数据库，数据库未做任何改动。'
+                           '请检查磁盘空间与文件夹权限后重试。') from exc
+    return target
 
 
 def _migration_2_add_columns(db):
@@ -102,10 +145,57 @@ def _migration_3_entry_policy(db):
         PRIMARY KEY(client,item_id))''')
 
 
+def backfill_default_deny_policy(db):
+    """Give every policy-less profile client an explicit deny row, never a grant.
+
+    Older builds created profile connections before `client_policy` existed,
+    and `_policy` used to fall back to full access for a missing row. This
+    closes that legacy path for every client the database knows about: each
+    policy-less profile client receives `(can_write=0, categories=[])` plus a
+    `policy:backfilled-deny` audit row. Access is restored only through the
+    owner-operated repair tool, never by guessing what an old client used to
+    be allowed.
+
+    Called from migration 4 (schema upgrade) *and* from `profile.Store` on
+    every open: the invariant is "no policy-less profile client exists", not
+    just "the upgrade filled them once". Any row that loses its policy -
+    through a crash, a bug, or an old backup - is denied again on the next
+    open. Idempotent: clients that already have a row are left untouched and
+    nothing is audited twice.
+    """
+    db.execute('''CREATE TABLE IF NOT EXISTS client_policy(
+        client TEXT PRIMARY KEY, can_write INTEGER NOT NULL,
+        categories TEXT NOT NULL)''')
+    db.execute('''CREATE TABLE IF NOT EXISTS config_audit(
+        seq INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL,
+        actor TEXT NOT NULL, operation TEXT NOT NULL,
+        target TEXT, detail TEXT)''')
+    rows = db.execute('''SELECT id FROM clients WHERE profile=1
+        AND id NOT IN (SELECT client FROM client_policy)''').fetchall()
+    for row in rows:
+        db.execute('INSERT INTO client_policy VALUES(?,?,?)',
+                   (row['id'], 0, '[]'))
+        db.execute('INSERT INTO config_audit(at,actor,operation,target,detail) '
+                   'VALUES(?,?,?,?,?)',
+                   (now(), 'owner', 'policy:backfilled-deny', row['id'], None))
+
+
+def _migration_4_default_deny_policy(db):
+    """Default-deny policy migration (schema version 4).
+
+    The backfill runs inside the migration transaction, so the upgrade is
+    atomic and idempotent. `profile.Store` also calls the backfill on every
+    open afterwards, so the deny invariant holds for rows that lose their
+    policy after the upgrade.
+    """
+    backfill_default_deny_policy(db)
+
+
 #: Ordered migrations; each entry is (version, callable(db)).
 _MIGRATIONS = (
     (2, _migration_2_add_columns),
     (3, _migration_3_entry_policy),
+    (4, _migration_4_default_deny_policy),
 )
 
 
@@ -118,6 +208,7 @@ class Store:
         # journal_mode once a transaction is open.
         with sqlite3.connect(self.path, timeout=15) as conn:
             conn.execute('PRAGMA journal_mode=WAL')
+        snapshot_before_upgrade(self.path)
         with self.db() as db:
             for statement in _BASELINE_STATEMENTS:
                 db.execute(statement)
@@ -255,14 +346,20 @@ class Store:
                 raise ValueError('这个 AI 已连接。请先关闭原连接，再重新连接。')
             db.execute('INSERT INTO clients(id,name,project,profile,digest,revoked,created_at) VALUES(?,?,?,?,?,0,?)',
                        (identifier, name, project, int(profile), hashlib.sha256(token.encode()).hexdigest(), now()))
-            # A profile connection must carry its policy in the same transaction:
-            # `_policy` falls back to full access for pre-policy rows created by
-            # older builds, so a policy-less row this build creates would be a
-            # silent amplification. The legacy store itself has no policy table,
-            # hence the existence check.
-            if profile and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='client_policy'").fetchone():
-                db.execute('INSERT INTO client_policy VALUES(?,?,?)',
-                           (identifier, 1, encode(sorted(PROFILE_KEYS))))
+            # `profile=True` is only the legacy "may touch the profile scope"
+            # flag. It carries no category or write evidence, so by itself it
+            # grants nothing: the connection starts with an explicit deny-all
+            # policy, written in this same transaction so a profile client never
+            # exists policy-less, and the owner opens categories afterwards with
+            # `update_client_policy` (audited). Callers that know what they are
+            # authorizing use `profile.Store.connect_user`, which states the
+            # categories up front. The policy table is part of the schema since
+            # migration 4, so there is nothing to probe for here.
+            if profile:
+                db.execute('INSERT INTO client_policy VALUES(?,?,?)', (identifier, 0, '[]'))
+                self._config_audit(db, 'client:policy', identifier,
+                                   encode({'can_write': False, 'categories': [],
+                                           'reason': 'legacy-connect-deny-all'}))
             self._stat(db, 'client_connected', {})
             self._config_audit(db, 'client:connect', identifier,
                                encode({'name': name, 'profile': bool(profile), 'project': project}))

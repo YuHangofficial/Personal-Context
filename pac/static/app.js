@@ -198,10 +198,9 @@ function page(id) {
   if (id === 'collect') renderCollect();
   if (id === 'access') renderAccess();
   if (id === 'library') renderLibrary();
-  if (id === 'connect') {
-    renderClients();
-    renderImportHistory();
-  }
+  // 登录只加载了会话数据：连接页的 AI 列表与外部资料状态必须在进入时就按真实
+  // 状态渲染，否则被撤销的连接、被暂停的来源在下一次刷新之前根本看不到。
+  if (id === 'connect') { renderClients(); renderSources(); renderImportHistory(); }
   if (id === 'settings') renderSettings();
   if (focusId === 'decision-view') openDecisionView();
   else if (focusId) {
@@ -1697,9 +1696,13 @@ function buildCategoryCheckboxes() {
     const input = el('input', undefined, wrapper);
     input.type = 'checkbox';
     input.value = key;
-    input.checked = true;
+    // 默认一个都不选：授权必须是所有者明确勾选的结果，而不是界面预设的「全部」。
+    input.checked = false;
     wrapper.append(document.createTextNode(' ' + label));
   }
+  const start = el('p', '默认一个都不选。只勾选你愿意让它了解的类别；没勾选的类别它读不到。', box);
+  start.className = 'hint';
+  start.style.gridColumn = '1 / -1';
   const note = el('p', '自定义分类的笔记不会被 AI 读到。', box);
   note.className = 'hint';
   note.style.gridColumn = '1 / -1';
@@ -1922,6 +1925,34 @@ const stateLabel = value => ({
   check_failed: '这次没能连上', retry_later: '稍后再试',
 }[value] || '尚未确认');
 
+/* 来源状态要说真话：同步失败、来源不可访问、文件被删除是三件不同的事。 */
+const SOURCE_PROBLEMS = {
+  localdir_root_missing: '找不到这个文件夹（可能被移动、改名，或所在设备没连上）。为安全起见已暂停向 AI 提供这份资料；没有删除任何东西。文件夹回来后，点「检查有没有新资料」。',
+  localdir_root_changed: '这个文件夹的位置现在指向了别处（被换成了快捷方式或联接）。为安全起见已停止读取。',
+  localdir_unreadable: '文件夹里有读不了的位置，这次没法确认资料是否完整，已暂停提供；没有删除任何东西。',
+  localdir_root_must_be_absolute: '文件夹需要填写完整路径。',
+  platform_retry: '服务暂时不可用，稍后会自动重试。',
+  restore_requires_authorization: '这是从备份恢复的来源，需要你重新授权后才会继续提供。',
+};
+
+function sourceProblem(source) {
+  if (!source.error || source.status === 'ok') return '';
+  if (SOURCE_PROBLEMS[source.error]) return SOURCE_PROBLEMS[source.error];
+  if (String(source.error).startsWith('sync_error_'))
+    return '最近一次检查没有成功（这不是资料被删除）。'
+      + (source.kind === 'localdir'
+        ? '在确认之前已暂停向 AI 提供这份资料，稍后会自动重试。'
+        : '页面显示的仍是上次存到本机的资料。');
+  return '';
+}
+
+function sourceState(source) {
+  if (source.kind === 'localdir' && source.status === 'blocked') return '已暂停：文件夹不可访问';
+  if (source.kind === 'localdir' && source.status === 'pending' && source.error)
+    return '已暂停：上次检查没成功，会自动重试';
+  return stateLabel(source.status);
+}
+
 function sourceHelp() {
   const kind = $('source-kind').value;
   $('ranges-label').textContent = { github: '要读哪些仓库？', qq: '要读哪些邮件文件夹？', feishu: '要读哪一份内容？' }[kind];
@@ -1971,7 +2002,9 @@ function renderSources() {
     card.dataset.sourceId = source.id;
     el('strong', source.label, card);
     el('p', (source.kind === 'imported' ? '你自己加入的文件' : '你选的内容：' + source.collection)
-      + ' · ' + stateLabel(source.status), card).className = 'hint';
+      + ' · ' + sourceState(source), card).className = 'hint';
+    const problem = sourceProblem(source);
+    if (problem) el('p', problem, card).className = 'callout warn';
     const detail = el('details', undefined, card);
     el('summary', '查看范围、连接和 AI 权限', detail);
     el('p', '上次成功检查资料：' + absolute(source.last_success), detail).className = 'hint';
@@ -2488,8 +2521,10 @@ function renderAccessClients() {
     button.className = 'lib-item';
     button.setAttribute('aria-current', String(client.id === accessSelectedId));
     el('span', client.name, button).className = 'title';
-    el('p', client.revoked ? '已撤销' : `可读 ${client.policy.categories.length} 类` +
-      (client.policy.can_write ? ' · 可补充' : ' · 只读'), button).className = 'hint';
+    el('p', client.revoked ? '已撤销'
+      : !client.policy.categories.length ? '尚未授权任何内容 · 读不到任何资料'
+      : `可读 ${client.policy.categories.length} 类` + (client.policy.can_write ? ' · 可补充' : ' · 只读'),
+      button).className = 'hint';
     button.onclick = () => { accessSelectedId = client.id; renderAccessClients(); renderAccessDetail(); };
   }
   if (!accessData.clients.some(c => c.profile)) {
@@ -2510,9 +2545,18 @@ function renderAccessDetail() {
   }
   el('h2', client.name, box);
   if (client.policy.legacy_fallback) {
-    const note = el('p', '旧连接没有单独设置过权限，当前兼容为全部可读。修改下方设置后即成为显式授权。', box);
+    // 默认拒绝之后，缺策略行的旧连接在后端即不可读：这里必须与后端一致，
+    // 不能说「全部可读」。
+    const note = el('p', '旧连接没有单独设置过权限，当前默认拒绝读取。在下方勾选类别并保存后即成为显式授权；如需恢复写入，请重新连接或联系所有者。', box);
     note.className = 'callout warn';
+  } else if (!client.policy.categories.length) {
+    const none = el('p', '目前没有授权它读取任何类别，所以它读到的内容是空的。勾选下面的类别并保存后才会生效。', box);
+    none.className = 'callout warn';
   }
+  // 授权结果以后端策略为准；这里只如实呈现，不代表它已经读取过。
+  el('p', `当前授权结果：可读 ${client.policy.categories.length} 类 · `
+    + (client.policy.can_write ? '可提出补充（仍需你确认）' : '只读，不能写入')
+    + ` · 已授权的资料来源 ${(client.sources || []).length} 个`, box).className = 'hint';
 
   el('h3', '按类别', box);
   const cats = el('div', undefined, box); cats.className = 'chips';

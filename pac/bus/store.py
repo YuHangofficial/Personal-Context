@@ -204,8 +204,18 @@ class Store:
                        (job['lease'],time.time()+180,job['source'],job['collection']))
             return job
 
-    def commit_page(self, job, records, cursor, complete=False, status='ok'):
-        """Raw blobs are durable before a single transaction commits records and checkpoint."""
+    def commit_page(self, job, records, cursor, complete=False, status='ok',
+                    inventory_complete=False):
+        """Raw blobs are durable before a single transaction commits records and checkpoint.
+
+        When the page carries a complete inventory (`inventory_complete`), the
+        same transaction also tombstones active cached items the inventory no
+        longer lists: their upstream file was deleted, renamed or moved out of
+        the authorized root. Reads and search already filter on
+        `visibility='active'`, so a tombstoned item stops being served
+        atomically with the rest of the page; the deletion is visible on the
+        changes stream. Historical versions stay untouched.
+        """
         prepared = []
         for incoming in records:
             r = dict(incoming)
@@ -234,16 +244,33 @@ class Store:
                               (job['source'],job['collection'],job['lease'])).fetchone():
                 raise RuntimeError('Job lease lost; checkpoint was not advanced')
             for r,digest in prepared:
-                old = db.execute('SELECT version FROM items WHERE id=?',(r['id'],)).fetchone()
+                old = db.execute('SELECT version,visibility FROM items WHERE id=?',(r['id'],)).fetchone()
                 fields = ('id','source','collection','native_id','kind','title','body','thread','occurred_at','updated_at','fetched_at','version','visibility')
                 db.execute('INSERT OR REPLACE INTO items VALUES('+','.join('?' for _ in range(14))+')',
                            [r.get(k) for k in fields]+[dumps(r)])
                 db.execute('DELETE FROM search WHERE id=?',(r['id'],))
                 db.execute('INSERT INTO search VALUES(?,?)',(r['id'],terms(r['title']+' '+r['body'])))
-                if not old or old['version'] != r['version']:
+                # A tombstoned item that comes back with byte-identical content has
+                # the same version hash, so compare visibility too: the return is
+                # a change the changes stream must report.
+                if not old or old['version'] != r['version'] or old['visibility'] != r['visibility']:
                     db.execute('INSERT OR IGNORE INTO versions VALUES(?,?,?)',(r['id'],r['version'],digest))
                     db.execute('INSERT INTO events(id,source,collection,version,visibility,at) VALUES(?,?,?,?,?,?)',
                                (r['id'],r['source'],r['collection'],r['version'],r['visibility'],r['fetched_at']))
+            if complete and inventory_complete:
+                seen = {record['native_id'] for record, _digest in prepared}
+                stale = db.execute("SELECT id,native_id,version FROM items WHERE source=? "
+                                   "AND collection=? AND visibility='active'",
+                                   (job['source'], job['collection'])).fetchall()
+                for row in stale:
+                    if row['native_id'] in seen:
+                        continue
+                    db.execute("UPDATE items SET visibility='deleted' WHERE id=?", (row['id'],))
+                    db.execute('DELETE FROM search WHERE id=?', (row['id'],))
+                    db.execute('INSERT INTO events(id,source,collection,version,visibility,at) '
+                               'VALUES(?,?,?,?,?,?)',
+                               (row['id'], job['source'], job['collection'],
+                                row['version'], 'deleted', now()))
             interval = json.loads(job['collection_config']).get('interval_seconds',
                         300 if job['kind']=='qq' or json.loads(job['collection_config']).get('module') in ('chat','calendar') else 900)
             interval=max(interval,cursor.get('minimum_interval_seconds',0))
@@ -254,7 +281,20 @@ class Store:
             if complete:
                 db.execute('UPDATE collections SET last_completed=? WHERE source=? AND id=?',(now(),job['source'],job['collection']))
 
-    def fail(self, job, code, blocked=False, retry_after=60):
+    def fail(self, job, code, blocked=False, retry_after=60, suspend=False):
+        """Record a failed sync attempt.
+
+        Three outcomes are kept apart on purpose:
+          * `blocked`  - the source is inaccessible or unauthorized; the
+            collection stops being served until the owner re-checks it;
+          * `suspend`  - a sync failure for a source whose validity cannot be
+            proven without a successful scan (local folders): the collection
+            drops to `pending`, which is not served but is retried by the
+            worker, and the next successful sync restores it on its own;
+          * neither    - a transient failure of a platform cache, which stays
+            served and is labelled `stale`.
+        A failed sync never deletes anything; only a complete inventory does.
+        """
         with self.db() as db:
             db.execute('BEGIN IMMEDIATE')
             if not db.execute('SELECT 1 FROM jobs WHERE source=? AND collection=? AND lease=?',
@@ -266,11 +306,23 @@ class Store:
                            (job['source'],job['collection']))
                 return
             db.execute('UPDATE collections SET status=?,error=? WHERE source=? AND id=?',
-                       ('blocked' if blocked else 'stale',code,job['source'],job['collection']))
+                       ('blocked' if blocked else 'pending' if suspend else 'stale',
+                        code,job['source'],job['collection']))
             if blocked:
                 db.execute('UPDATE collections SET authorized=0 WHERE source=? AND id=?',(job['source'],job['collection']))
             db.execute('UPDATE jobs SET lease=NULL,lease_until=0,failures=failures+1,due=? WHERE source=? AND collection=?',
                        (time.time()+max(retry_after,min(3600,30*2**min(job['failures'],7))),job['source'],job['collection']))
+
+    def item_active(self, identifier):
+        """True while a cached item exists and has not been withdrawn upstream.
+
+        Used by the profile layer so a memory derived from a source item stops
+        being shared with an AI once that item is deleted or moved out of the
+        authorized scope; an unknown id counts as not active.
+        """
+        with self.db() as db:
+            row = db.execute('SELECT visibility FROM items WHERE id=?', (identifier,)).fetchone()
+        return bool(row) and row['visibility'] == 'active'
 
     def decorate(self, row):
         r = json.loads(row['record'])

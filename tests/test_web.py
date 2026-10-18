@@ -3,6 +3,7 @@ from fastapi.testclient import TestClient
 from pac.web import create_app
 from pac.profile import Store
 from pac import connections
+from tests.grants import FULL
 
 
 @pytest.fixture
@@ -65,7 +66,7 @@ def test_nonexistent_project_is_not_registered(client, tmp_path):
 def test_connection_preview_apply_restore(client, tmp_path):
     h = login(client)
     p = client.post('/api/action/project', json={'name':'A','path':str(tmp_path)}, headers=h).json()['id']
-    r = client.post('/api/action/connect-preview', json={'client':'claude-code','project':p,'path':str(tmp_path),'profile':True}, headers=h)
+    r = client.post('/api/action/connect-preview', json={'client':'claude-code','project':p,'path':str(tmp_path),'profile':True,'categories':['profile.background']}, headers=h)
     assert r.status_code == 200
     preview = r.json()
     assert not (tmp_path/'.mcp.json').exists()
@@ -83,7 +84,7 @@ def test_connection_preview_apply_restore(client, tmp_path):
 def test_user_agent_preview_is_side_effect_free_and_unique(tmp_path):
     c = TestClient(create_app(tmp_path, 'test-local-secret', test_mode=True), base_url='http://127.0.0.1:8798')
     h = login(c)
-    request = {'client':'codex','can_write':True}
+    request = {'client':'codex','can_write':True,'categories':['profile.background']}
     first = c.post('/api/action/connect-preview', json=request, headers=h).json()
     second = c.post('/api/action/connect-preview', json=request, headers=h).json()
     assert first['client_id'] != second['client_id']
@@ -102,7 +103,7 @@ def test_old_duplicate_keeps_configured_connection(tmp_path):
     home = root/'test-client-home'
     home.mkdir(parents=True)
     store = Store(root)
-    current = store.connect_user('codex')
+    current = store.connect_user('codex', **FULL)
     with store.db() as db:
         db.execute('INSERT INTO clients(id,name,project,profile,digest,revoked,created_at) VALUES(?,?,?,?,?,0,?)',
                    ('old-extra','codex',None,1,hashlib.sha256(b'unused').hexdigest(),'2099-01-01'))

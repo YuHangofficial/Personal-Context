@@ -219,7 +219,7 @@ def test_old_read_before_rewrite_is_not_this_round(tmp_path):
     """An earlier read must not look like a successful test of a fresh write."""
     root = tmp_path / 'data'
     store = Store(root)
-    connected = store.connect_user('codex')
+    connected = store.connect_user('codex', False, ['profile.goals'])
     with store.db() as db:
         db.execute('UPDATE clients SET last_read_at=? WHERE id=?',
                    ('2026-01-01T00:00:00+00:00', connected['id']))
@@ -576,7 +576,7 @@ def test_a_new_write_after_rollback_reopens_the_round(round_root):
     that round and leave the pre-rollback read outside it.
     """
     store = Store(round_root)
-    connected = store.connect_user('claude-code')
+    connected = store.connect_user('claude-code', False, ['profile.goals'])
     keys = round_root / 'credentials'
     keys.mkdir(parents=True)
     (keys / (connected['id'] + '.key')).write_text(connected['token'], encoding='utf-8')
@@ -617,7 +617,7 @@ def test_an_old_database_keeps_its_rows_and_gains_the_rollback_marker(tmp_path):
     upgraded in place; no verification row is thrown away to get the flag."""
     root = tmp_path / 'data'
     store = Store(root)
-    connected = store.connect_user('codex')
+    connected = store.connect_user('codex', False, ['profile.goals'])
     store.mark_config_written(connected['id'], str(tmp_path / 'config.toml'), 'b' * 32)
     # Rebuild the table the way an e8dee70 database has it: no `restored_at`.
     with sqlite3.connect(root / 'memory.sqlite3') as db:

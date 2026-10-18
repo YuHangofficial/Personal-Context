@@ -11,6 +11,7 @@ from pac.context import (ContextService, parse_import, parse_markdown, parse_pla
                          content_fingerprint, short_title)
 from pac.profile import Store
 from pac.web import create_app
+from tests.grants import FULL
 
 
 @pytest.fixture
@@ -508,7 +509,7 @@ def test_overview_is_empty_safe(service):
 
 def test_agent_written_entries_appear_in_the_library(tmp_path):
     store = Store(tmp_path)
-    token = store.connect_user('codex')['token']
+    token = store.connect_user('codex', **FULL)['token']
     store.save(token, 'profile', [{'fact_key': 'profile.skills', 'content': 'Learning Python',
                                    'evidence': '用户自述'}], 'agent-one')
     approve_all(store)          # V5: an AI write waits for the owner
@@ -544,7 +545,7 @@ def test_local_notes_are_never_handed_to_an_ai(tmp_path):
     service.create('我希望长期学习人工智能。', category='profile.goals', title='学习目标')
     service.create('我在做嵌入式硬件。', category='profile.background')
 
-    token = store.connect_user('codex')['token']   # every category allowed
+    token = store.connect_user('codex', **FULL)['token']   # every category allowed
     readable = store.profile(token)['items']
     assert not any('私人笔记' in item['content'] for item in readable), \
         'a local note leaked to the AI'
@@ -561,7 +562,7 @@ def test_imported_notes_are_also_local_only(tmp_path):
     preview = service.preview_import('notes.md', SAMPLE_MD)
     service.apply_import(preview['token'],
                          [{'index': r['index'], 'action': 'new'} for r in preview['rows']])
-    token = store.connect_user('codex')['token']
+    token = store.connect_user('codex', **FULL)['token']
     assert service.list_entries()['total'] == 3
     assert store.profile(token)['items'] == [], 'imported notes leaked to the AI'
 
@@ -572,7 +573,7 @@ def test_an_imported_row_filed_as_a_fact_is_readable(tmp_path):
     preview = service.preview_import('notes.md', SAMPLE_MD)
     service.apply_import(preview['token'],
                          [{'index': 0, 'action': 'new', 'category': 'profile.goals'}])
-    token = store.connect_user('codex')['token']
+    token = store.connect_user('codex', **FULL)['token']
     readable = store.profile(token)['items']
     assert len(readable) == 1 and readable[0]['fact_key'] == 'profile.goals'
 
@@ -580,7 +581,7 @@ def test_an_imported_row_filed_as_a_fact_is_readable(tmp_path):
 def test_agent_observations_stay_readable(tmp_path):
     """The fix must not blind an AI to what it recorded itself."""
     store = Store(tmp_path)
-    token = store.connect_user('codex')['token']
+    token = store.connect_user('codex', **FULL)['token']
     store.save(token, 'profile', [{'content': 'Learning Python', 'evidence': '用户自述'}], 'obs')
     approve_all(store)          # V5: an AI write waits for the owner
     ContextService(store)          # backfill marks it origin_kind='agent'
@@ -591,7 +592,7 @@ def test_agent_observations_stay_readable(tmp_path):
 def test_visibility_holds_without_the_context_layer(tmp_path):
     """`_visible` must not depend on context_meta existing at all."""
     store = Store(tmp_path)
-    token = store.connect_user('codex')['token']
+    token = store.connect_user('codex', **FULL)['token']
     store.save(token, 'profile', [{'content': 'free observation', 'evidence': '用户自述'}], 'obs')
     approve_all(store)          # V5: an AI write waits for the owner
     ContextService(store)                       # creates context_meta
@@ -631,7 +632,7 @@ def test_entries_written_by_an_ai_show_up_in_the_library(tmp_path):
     and its category could never be saved again from the editor."""
     store = Store(tmp_path)
     service = ContextService(store)
-    token = store.connect_user('codex')['token']
+    token = store.connect_user('codex', **FULL)['token']
     store.save(token, 'profile', [{'fact_key': 'profile.occupation', 'content': 'AI wrote this',
                                    'evidence': '用户自述'}], 'ai-1')
     approve_all(store)          # V5: an AI write waits for the owner
@@ -655,7 +656,7 @@ def test_an_approved_batch_becomes_visible_in_the_library(tmp_path):
     """F1, second path: approving a pending batch in Settings."""
     store = Store(tmp_path)
     service = ContextService(store)
-    token = store.connect_user('codex')['token']
+    token = store.connect_user('codex', **FULL)['token']
     pending = store.save(token, 'profile', [{'fact_key': 'profile.interests',
                                              'content': '喜欢跑步', 'evidence': '用户自述',
                                              'inferred': True}], 'ai-2')
