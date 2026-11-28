@@ -7,6 +7,7 @@ import json
 import shutil
 import sqlite3
 import subprocess
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -639,4 +640,252 @@ def test_the_main_step_asks_for_a_full_restart_not_a_new_conversation():
     assert '完全退出' in connections.RESTART_HINT
     assert '只开一个新对话往往不够' in connections.RESTART_HINT
     assert '只开一个新对话通常不够' in step
+
+
+# --------------------------------------------------------------------------- #
+# The two windows the second-pass review could still drive a wrong verdict through
+# --------------------------------------------------------------------------- #
+
+def test_a_read_landing_inside_the_write_still_counts_for_this_round(
+        round_client, round_root, monkeypatch):
+    """Bug: a read that landed between the real swap and `written_at` was lost.
+
+    The reproduction does not read after `apply()` returns: it hooks the write
+    itself, so the real `Store.profile()` read happens after the actual
+    `os.replace` while `apply` is still running - earlier than `apply`'s return
+    value, earlier than `mark_config_written`, and (before the fix) earlier than
+    the round's start. The target file already existed at that moment; the read
+    belongs to this round whatever the clock says about a few microseconds.
+    """
+    headers = login(round_client)
+    preview = preview_connection(round_client, headers)
+    target = Path(preview['target'])
+    real_write = connections.atomic_write
+    observed = []
+
+    def write_then_read(path, text, **kwargs):
+        real_write(path, text, **kwargs)
+        if Path(path) == target and not observed:
+            assert target.is_file(), 'the inserted read must follow the real swap'
+            read_as_client(round_root, preview['client_id'])
+            observed.append('read')
+
+    monkeypatch.setattr(connections, 'atomic_write', write_then_read)
+    applied = apply_preview(round_client, headers, preview['preview_id'])
+    assert observed == ['read'], 'the reproduction must insert a real read mid-write'
+
+    assert applied['verification']['state'] == 'read_this_round'
+    assert applied['verification']['label'] == '本轮收到读取'
+    row = verification_of(round_client, preview['client_id'])
+    assert row['state'] == 'read_this_round'
+    assert row['label'] == '本轮收到读取'
+    assert row['read_this_round'] is True
+    # The round starts at the swap, which cannot be later than a read that could
+    # only succeed once the swap had happened.
+    assert (datetime.fromisoformat(row['baseline_at'])
+            <= datetime.fromisoformat(row['last_read_at']))
+
+
+def test_a_read_that_finished_before_the_swap_is_not_this_round(
+        round_client, round_root, monkeypatch):
+    """The other side of the same window: an old-config read must not count.
+
+    Dating the round earlier - before the temporary copy is staged, or with a
+    fudge factor for clock skew - would make this stale read look like proof
+    that the new config was picked up, so the fix must not widen downwards.
+    """
+    headers = login(round_client)
+    preview = preview_connection(round_client, headers)
+    target = Path(preview['target'])
+    real_write = connections.atomic_write
+    observed = []
+
+    def read_then_write(path, text, **kwargs):
+        if Path(path) == target and not observed:
+            # The old file is still the file on disk; this read proves nothing
+            # about the config the round is writing.
+            read_as_client(round_root, preview['client_id'])
+            observed.append('read')
+            time.sleep(0.002)  # keep the two clock reads clearly ordered
+        real_write(path, text, **kwargs)
+
+    monkeypatch.setattr(connections, 'atomic_write', read_then_write)
+    applied = apply_preview(round_client, headers, preview['preview_id'])
+    assert observed == ['read'], 'the reproduction must insert a real read before the swap'
+
+    assert applied['verification']['state'] == 'config_written'
+    assert applied['verification']['label'] == '配置已写入'
+    row = verification_of(round_client, preview['client_id'])
+    assert row['state'] == 'config_written'
+    assert row['read_this_round'] is False
+    assert (datetime.fromisoformat(row['last_read_at'])
+            < datetime.fromisoformat(row['baseline_at']))
+
+
+CHECK_IN_FLIGHT_HARNESS = r"""
+const vm = require('node:vm');
+const fs = require('node:fs');
+const app = fs.readFileSync('pac/static/app.js', 'utf8');
+const elements = new Map();
+const $ = id => {
+  if (!elements.has(id)) elements.set(id, {
+    scrollIntoView() {}, children: [], hidden: false, textContent: '', value: '',
+  });
+  return elements.get(id);
+};
+const el = (tag, text, parent) => { const node = { tag, text, children: [] }; (parent.children ??= []).push(node); return node; };
+const clear = node => (node.children = [], node);
+const ver = (state, label) => ({ state, label, detail: 'detail', stuck_at: 'step', hints: [] });
+const a = { id: 'A', name: 'codex', project: null, revoked: 0, verification: ver('config_written', 'CONFIG_WRITTEN_A') };
+const b = { id: 'B', name: 'claude-code', project: null, revoked: 0, verification: ver('read_this_round', 'READ_THIS_ROUND_B') };
+let release;
+const gate = new Promise(resolve => { release = resolve; });
+const ctx = {
+  $, clear, el, state: { clients: [a, b] }, run: f => f(), tell() {},
+  refresh: async () => { await gate; },
+  act: async () => { throw Error('the check handler must not call an action'); },
+};
+vm.createContext(ctx);
+const slice = (from, to) => app.slice(app.indexOf(from), app.indexOf(to));
+vm.runInContext(slice('function verificationTone', 'function renderClients')
+  + 'let preview = null; let selectedClient = "A";', ctx);
+vm.runInContext(slice("$('check').onclick", "$('config-restore').onclick"), ctx);
+// A's box says "配置已写入"; the owner clicks "看看是否读到了" and the refresh hangs.
+const pending = $('check').onclick();
+// While that request is still in flight, the owner clicks B's verified card.
+vm.runInContext('selectedClient = "B"; showVerification(state.clients[1]);', ctx);
+const during = $('verify-status').children[0].children[0].text;
+release();
+pending.then(() => {
+  const shown = $('verify-status').children[0].children[0].text;
+  const selected = vm.runInContext('selectedClient', ctx);
+  console.log(JSON.stringify({ requested: 'A', during, shown, selected }));
+  process.exit(during === 'READ_THIS_ROUND_B' && shown === 'CONFIG_WRITTEN_A' && selected === 'A' ? 0 : 1);
+}, error => {
+  console.log(JSON.stringify({ error: String(error && error.message) }));
+  process.exit(1);
+});
+"""
+
+
+def test_check_answers_for_the_connection_it_was_started_from(tmp_path):
+    """Bug: "看看是否读到了" switched connection while the request was in flight.
+
+    The click must pin the connection before the first await: `refresh()` takes a
+    round trip, and a click on another card during it used to repoint the lookup,
+    so a check started from A reported B's read as A's result. The harness pauses
+    the refresh on purpose and asserts the box the owner is looking at, not only
+    the final state after everything settled.
+    """
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('node is not installed; the source check above still applies')
+    harness = tmp_path / 'check_in_flight_harness.cjs'
+    harness.write_text(CHECK_IN_FLIGHT_HARNESS, encoding='utf-8')
+    try:
+        done = subprocess.run([node, str(harness)], cwd=str(ROOT),
+                              capture_output=True, text=True, timeout=120)
+    except OSError as error:
+        pytest.skip(f'node cannot be started here: {error}')
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert '"shown":"CONFIG_WRITTEN_A"' in done.stdout.replace(' ', '')
+
+
+def test_the_check_handler_pins_its_connection_before_awaiting_the_refresh():
+    """Cheap guard on the ordering the harness above depends on."""
+    source = (ROOT / 'pac' / 'static' / 'app.js').read_text(encoding='utf-8')
+    handler = source.split("$('check').onclick", 1)[1].split(
+        "$('config-restore').onclick", 1)[0]
+    pin = handler.index('const targetId = selectedClient')
+    assert pin < handler.index('await refresh()'), \
+        'the connection must be pinned before the request starts'
+    assert 'c.id === targetId' in handler
+    assert 'find(c => c.id === selectedClient)' not in handler, \
+        'the lookup must not re-read the card-clicked global after the await'
+
+
+PREVIEW_TARGET_HARNESS = r"""
+const vm = require('node:vm');
+const fs = require('node:fs');
+const app = fs.readFileSync('pac/static/app.js', 'utf8');
+const elements = new Map();
+const $ = id => {
+  if (!elements.has(id)) elements.set(id, {
+    scrollIntoView() {}, children: [], hidden: false, textContent: '', value: '',
+    checked: true, disabled: false, querySelectorAll: () => [{ value: 'profile.background' }],
+  });
+  return elements.get(id);
+};
+const el = (tag, text, parent) => { const node = { tag, text, children: [] }; (parent.children ??= []).push(node); return node; };
+const clear = node => (node.children = [], node);
+const ver = (state, label) => ({ state, label, detail: 'detail', stuck_at: 'step', hints: [] });
+const a = { id: 'A', name: 'codex', project: null, revoked: 0, verification: ver('config_written', 'CONFIG_WRITTEN_A') };
+const b = { id: 'B', name: 'claude-code', project: null, revoked: 0, verification: ver('read_this_round', 'READ_THIS_ROUND_B') };
+const ctx = {
+  $, clear, el, state: { clients: [a, b] }, refresh: async () => {}, run: f => f(), tell() {},
+  act: async action => {
+    if (action !== 'connect-preview') throw Error('unexpected action ' + action);
+    return { preview_id: 'preview-C', client_id: 'C-pending',
+             target: 'C:\\Users\\demo\\.codex\\config.toml', content: 'previewed',
+             replaces_personal_context: false };
+  },
+};
+vm.createContext(ctx);
+const slice = (from, to) => app.slice(app.indexOf(from), app.indexOf(to));
+vm.runInContext(slice('function verificationTone', 'function renderClients')
+  + 'let preview = null; let selectedClient = "B";', ctx);
+vm.runInContext(slice("$('connect-preview').onclick", "$('connect-apply').onclick")
+  + slice("$('check').onclick", "$('config-restore').onclick"), ctx);
+(async () => {
+  // B's verification area is open.
+  vm.runInContext('showVerification(state.clients[1]);', ctx);
+  const opened = $('verify-status').children[0].children[0].text;
+  // The owner previews another AI and then edits the add-AI form.
+  await $('connect-preview').onclick();
+  vm.runInContext('invalidatePreview();', ctx);
+  const pinned = vm.runInContext('selectedClient', ctx);
+  // A check must still answer for B, the connection whose box is open.
+  await $('check').onclick();
+  const shown = $('verify-status').children[0].children[0].text;
+  const selected = vm.runInContext('selectedClient', ctx);
+  console.log(JSON.stringify({ opened, pinned, shown, selected }));
+  process.exit(opened === 'READ_THIS_ROUND_B' && pinned === 'B'
+    && shown === 'READ_THIS_ROUND_B' && selected === 'B' ? 0 : 1);
+})().catch(error => {
+  console.log(JSON.stringify({ error: String(error && error.message) }));
+  process.exit(1);
+});
+"""
+
+
+def test_previewing_another_ai_keeps_the_open_verification_target(tmp_path):
+    """Bug: a preview of an unconfirmed connection stole the check target.
+
+    Opening B's verification area, previewing A and then editing the add form
+    left B on screen but A's unconfirmed preview id inside, and the single-active
+    fallback hid that loss. A preview is not a connection: it must never become
+    the target.
+    """
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('node is not installed; the source check above still applies')
+    harness = tmp_path / 'preview_target_harness.cjs'
+    harness.write_text(PREVIEW_TARGET_HARNESS, encoding='utf-8')
+    try:
+        done = subprocess.run([node, str(harness)], cwd=str(ROOT),
+                              capture_output=True, text=True, timeout=120)
+    except OSError as error:
+        pytest.skip(f'node cannot be started here: {error}')
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert '"pinned":"B"' in done.stdout.replace(' ', '')
+
+
+def test_the_preview_handler_never_targets_the_unconfirmed_connection():
+    """Cheap guard: only the server's apply answer may point the box at a new id."""
+    source = (ROOT / 'pac' / 'static' / 'app.js').read_text(encoding='utf-8')
+    handler = source.split("$('connect-preview').onclick", 1)[1].split(
+        'function invalidatePreview()', 1)[0]
+    assert 'preview.client_id' not in handler, \
+        'a preview names no connection yet, so it cannot be the check target'
+
 

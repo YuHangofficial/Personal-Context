@@ -1668,6 +1668,10 @@ async function copyText(text) {
 
 const clientName = { codex: 'Codex', 'claude-code': 'Claude Code' };
 let preview = null;
+// The connection whose verification box is open, and the connection the page's
+// "看看是否读到了" asks about. Only a real connection id ever goes here: a
+// preview is a config that has not been written yet, so a preview id must never
+// become the target - it would name a connection the owner never confirmed.
 let selectedClient = null;
 
 const CATEGORY_LABELS = {
@@ -1768,6 +1772,13 @@ function renderClients() {
       if (!yes) return;
       await act('revoke', { id: client.id });
       await refresh();
+      // The verification box belonged to the connection that may no longer
+      // read anything. Drop it instead of leaving a verdict the next "看看是否
+      // 读到了" would have to refuse to answer for.
+      if (selectedClient === client.id) {
+        selectedClient = null;
+        $('verify-step').hidden = true;
+      }
       tell('已停止。', 'ok');
     });
   }
@@ -1786,7 +1797,11 @@ $('connect-preview').onclick = () => run(async () => {
   preview = await act('connect-preview', {
     client: $('client').value, can_write: $('can-write').checked, categories,
   });
-  selectedClient = preview.client_id;
+  // No `selectedClient` here: the preview names a connection that does not
+  // exist until the owner confirms it, and pointing the box (and the next
+  // "看看是否读到了") at that unconfirmed id would either lose the connection
+  // whose verification area is open or silently retarget it to whatever single
+  // connection happens to be active.
   $('connection-preview').hidden = false;
   $('preview-summary').textContent = `将在你的电脑上更新：${preview.target}。`
     + (preview.replaces_personal_context
@@ -1831,8 +1846,19 @@ $('copy').onclick = () => run(async () => {
   tell('已复制。到 AI 的聊天框粘贴并发送。', 'ok');
 });
 $('check').onclick = () => run(async () => {
+  // Pin the connection this click is about *before* the first await. `refresh()`
+  // takes a round trip, and while it runs the owner can click another card's
+  // "试试它是否认识我", which repoints `selectedClient`. Reading it after the
+  // await would then answer for a connection they did not ask about.
+  const targetId = selectedClient;
   await refresh();
-  let client = state.clients.find(c => c.id === selectedClient);
+  let client = state.clients.find(c => c.id === targetId && !c.revoked && c.project === null);
+  if (!client && targetId) {
+    // The connection whose box is open is gone. Falling back to another
+    // connection here would present a different connection's read as the
+    // answer to this click, so say so and let the owner pick a card again.
+    throw new Error('这个连接已经不在了。请在下面重新点“试试它是否认识我”，再检查是否读到了。');
+  }
   // Prefer the round-scoped verification over a bare last_read_at: an old read
   // must not look like a successful test of the config just written.
   if (!client) {
@@ -1844,6 +1870,8 @@ $('check').onclick = () => run(async () => {
       throw new Error('请先在连接卡片里点“试试它是否认识我”，再检查是否读到了。');
     }
   }
+  // The box now shows this connection, so the page's target follows the box.
+  selectedClient = client.id;
   showVerification(client);
 });
 $('config-restore').onclick = () => run(async () => {

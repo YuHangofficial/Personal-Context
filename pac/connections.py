@@ -91,12 +91,22 @@ def plan(root, client, project_path, client_id, user_level=False, home=None):
             'warning': '用户级连接；项目内已有同名连接可能优先，请核对客户端实际读取结果。' if user_level else '旧项目级配置；请改用用户级连接。'}
 
 
-def atomic_write(path, text):
+def atomic_write(path, text, *, before_replace=None):
+    """Write `text` beside `path`, then swap it in with a single `os.replace`.
+
+    `before_replace` runs once the new bytes are staged and immediately before
+    the swap. Staging takes time, and only the swap makes the new content
+    readable, so a caller that needs to date the change must stamp it here
+    rather than before staging; otherwise a client that reads the new file the
+    instant it appears can end up with a read stamped earlier than the change.
+    """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + '.' + uuid.uuid4().hex + '.tmp')
     try:
         tmp.write_text(text, encoding='utf-8')
+        if before_replace is not None:
+            before_replace()
         os.replace(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)
@@ -113,12 +123,24 @@ def apply(root, preview):
     record = {'target': str(target), 'existed': target.exists(), 'before': old,
               'after_sha256': hashlib.sha256(preview['content'].encode()).hexdigest()}
     atomic_write(folder / (identifier + '.json'), json.dumps(record, ensure_ascii=False))
-    # Date the round from the moment the new bytes are on disk, not from
-    # whenever the caller later saves that fact. A client can read the new
-    # config a few milliseconds later; a start recorded after that read would
-    # leave the read out of the round it belongs to.
-    atomic_write(target, preview['content'])
-    written_at = datetime.now(timezone.utc).isoformat()
+    # Date the round from the moment the old file stops being the file on disk,
+    # and take that moment *inside* the write, immediately before the swap.
+    # Two later moments are wrong. `written_at` after this function returns is
+    # too late: a client can read the new config first, and that read belongs to
+    # this round. A stamp taken before the temporary copy is staged is too
+    # early in the other direction: it would date the round from before the
+    # change, so a read that finished while the old config was still in place
+    # (its timestamp is taken when the read completes) could be counted as
+    # proof of a file it never saw. Stamping right before `os.replace` leaves
+    # exactly two cases: a read that finished after the swap counts, one that
+    # finished before it does not.
+    stamped = {}
+
+    def stamp_written_at():
+        stamped['at'] = datetime.now(timezone.utc).isoformat()
+
+    atomic_write(target, preview['content'], before_replace=stamp_written_at)
+    written_at = stamped['at']
     # `config_written` says only what this function knows for certain: the file
     # is now on disk. A read is a separate fact, recorded by the AI's own call.
     return {'backup_id': identifier, 'status': 'config_written', 'target': str(target),

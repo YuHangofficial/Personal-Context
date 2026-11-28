@@ -80,11 +80,14 @@ class Store(LegacyStore):
         mistaken for a successful test of what the page just wrote. Only the
         config path and the backup id are kept - never the credential.
 
-        `baseline_at` is the moment the file on disk actually changed, which the
-        caller takes right after writing it. Saving this row happens later, and a
-        client can read the new config within milliseconds of the write: dating
-        the round from this save would drop exactly those reads from the round
-        they belong to.
+        `baseline_at` is the instant the file on disk changed, which the caller
+        stamps immediately before the swap inside the write itself. Saving this
+        row happens later, and a client can read the new config within
+        milliseconds of the swap, even before the writer returns: dating the
+        round from this save would drop exactly those reads from the round they
+        belong to. `Store.profile()` stamps a read when it finishes, so a read
+        that completed after the swap is dated after this baseline, and one
+        that completed while the old file was still in place is dated before it.
         """
         with self.db() as db:
             if not db.execute('SELECT 1 FROM clients WHERE id=?', (client,)).fetchone():
