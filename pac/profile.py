@@ -25,9 +25,15 @@ class Store(LegacyStore):
                 CREATE TABLE IF NOT EXISTS profile_meta(id TEXT,version INTEGER,metadata TEXT NOT NULL,PRIMARY KEY(id,version));
                 CREATE TABLE IF NOT EXISTS recording_rules(id INTEGER PRIMARY KEY,category TEXT,keyword TEXT);
                 CREATE TABLE IF NOT EXISTS review_state(client TEXT PRIMARY KEY,last_checked_at TEXT,last_status TEXT,last_attempt_at TEXT);
-                CREATE TABLE IF NOT EXISTS verify_state(client TEXT PRIMARY KEY,baseline_at TEXT NOT NULL,target TEXT,backup_id TEXT);
+                CREATE TABLE IF NOT EXISTS verify_state(client TEXT PRIMARY KEY,baseline_at TEXT NOT NULL,target TEXT,backup_id TEXT,restored_at TEXT);
                 CREATE TABLE IF NOT EXISTS client_policy(client TEXT PRIMARY KEY,can_write INTEGER NOT NULL,categories TEXT NOT NULL);
             ''')
+            # Builds that shipped before rollbacks closed a round created this
+            # table without `restored_at`, and `CREATE TABLE IF NOT EXISTS`
+            # cannot add a column. Guarded, so a database written by an older
+            # build keeps opening without losing its rows.
+            if 'restored_at' not in {column[1] for column in db.execute('PRAGMA table_info(verify_state)')}:
+                db.execute('ALTER TABLE verify_state ADD COLUMN restored_at TEXT')
 
     def connect_user(self, name, can_write=True, categories=None, identifier=None, token=None, project=None):
         """Create a profile connection and its policy in one transaction.
@@ -67,32 +73,43 @@ class Store(LegacyStore):
         r=db.execute('SELECT * FROM client_policy WHERE client=?',(actor['id'],)).fetchone()
         return dict(r) if r else {'can_write':True,'categories':encode(sorted(PROFILE_KEYS))}
 
-    def mark_config_written(self, client, target, backup_id=None):
+    def mark_config_written(self, client, target, backup_id=None, baseline_at=None):
         """Anchor this connection's verification round at the config write.
 
         A read before this moment belongs to an earlier round and must not be
         mistaken for a successful test of what the page just wrote. Only the
         config path and the backup id are kept - never the credential.
+
+        `baseline_at` is the moment the file on disk actually changed, which the
+        caller takes before writing it. Saving this row happens later, and a
+        client can read the new config within milliseconds of the write: dating
+        the round from this save would drop exactly those reads from the round
+        they belong to.
         """
         with self.db() as db:
             if not db.execute('SELECT 1 FROM clients WHERE id=?', (client,)).fetchone():
                 return {'status': 'unknown_client'}
-            db.execute('INSERT INTO verify_state(client,baseline_at,target,backup_id) VALUES(?,?,?,?) '
-                       'ON CONFLICT(client) DO UPDATE SET baseline_at=excluded.baseline_at,'
-                       'target=excluded.target,backup_id=excluded.backup_id',
-                       (client, now(), str(target), backup_id))
+            db.execute('INSERT INTO verify_state(client,baseline_at,target,backup_id,restored_at) '
+                       'VALUES(?,?,?,?,NULL) ON CONFLICT(client) DO UPDATE SET '
+                       'baseline_at=excluded.baseline_at,target=excluded.target,'
+                       'backup_id=excluded.backup_id,restored_at=NULL',
+                       (client, baseline_at or now(), str(target), backup_id))
         return {'status': 'config_written'}
 
     def mark_config_restored(self, backup_id):
-        """After a rollback the written config is gone, so stop claiming it is.
+        """Close this round after a rollback: the write it checked is gone.
 
-        The round marker is kept (never deleted); only the "written" part is
-        dropped, so the page falls back to "还未读" instead of pretending a
-        config that was just rolled back is still in place.
+        Dropping only the "written" part would leave the round's start in place,
+        so a read that arrived before the rollback kept being counted as a
+        successful test of a config that no longer exists. The round is marked
+        closed instead; it reopens only when another config is written.
         """
         with self.db() as db:
-            db.execute('UPDATE verify_state SET target=NULL WHERE backup_id=?', (str(backup_id),))
-        return {'status': 'config_restored'}
+            stored = db.execute('SELECT client FROM verify_state WHERE backup_id=?',
+                                (str(backup_id),)).fetchone()
+            db.execute('UPDATE verify_state SET target=NULL,restored_at=? WHERE backup_id=?',
+                       (now(), str(backup_id)))
+        return {'status': 'config_restored', 'client': stored['client'] if stored else None}
 
     def principal(self, token):
         with self.db() as db:
@@ -484,8 +501,9 @@ class Store(LegacyStore):
                 # The verification round record: when this connection's current
                 # config was written, and where. It holds no credential - the
                 # key file path is never stored, only the target config and the
-                # backup id of the write.
-                verify=db.execute('SELECT baseline_at,target,backup_id FROM verify_state WHERE client=?',
+                # backup id of the write. `restored_at` marks a round that was
+                # rolled back and is therefore closed.
+                verify=db.execute('SELECT baseline_at,target,backup_id,restored_at FROM verify_state WHERE client=?',
                                   (row['id'],)).fetchone()
                 row['verify']=dict(verify) if verify else None
         return rows

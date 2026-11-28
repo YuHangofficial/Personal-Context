@@ -423,19 +423,32 @@ def create_app(root, login_secret, port=8798, test_mode=False, launch_ticket=Non
                 raise
             # The file is on disk - only now record this round's start, so a
             # read from an earlier connection can never be mistaken for a
-            # successful test of what was just written. Recording it is a
+            # successful test of what was just written. The start itself is the
+            # moment `apply` replaced the file (`written_at`), not this save: a
+            # client can read the new config milliseconds after the write, and
+            # dating the round from here would drop that read. Recording it is a
             # separate step: if it fails the config is still written, so the
             # connection must not be revoked and the caller must see the error.
-            store.mark_config_written(connection['id'], result['target'], result['backup_id'])
+            store.mark_config_written(connection['id'], result['target'], result['backup_id'],
+                                      baseline_at=result.get('written_at'))
             folders = project_folders()
             row = next((c for c in store.clients() if c['id'] == connection['id']), None)
             if row is not None:
                 result['verification'] = verification_for(row, folders)
+            # Named explicitly so the page shows the connection it just wrote
+            # rather than whichever card was clicked last.
+            result['client_id'] = connection['id']
             return result
         elif action == 'restore-config':
             result = connections.restore(root, data['backup_id'])
             # The config the round was verifying has just been rolled back.
-            store.mark_config_restored(data['backup_id'])
+            closed = store.mark_config_restored(data['backup_id'])
+            client_id = closed.get('client')
+            result['client_id'] = client_id
+            if client_id:
+                row = next((c for c in store.clients() if c['id'] == client_id), None)
+                if row is not None:
+                    result['verification'] = verification_for(row, project_folders())
             return result
         elif action == 'feedback':
             store.feedback(**data)

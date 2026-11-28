@@ -1807,13 +1807,20 @@ $('can-write').onchange = invalidatePreview;
 
 $('connect-apply').onclick = () => run(async () => {
   if (!preview) throw new Error('请先点“下一步：看看会改什么”。');
+  // The connection being written is the one this preview belongs to, and its id
+  // is pinned before the first await. `selectedClient` follows the card the
+  // owner clicked last ("试试它是否认识我"), so reading it after the write would
+  // let another connection's old success pose as this round's result.
+  const previewId = preview.client_id;
   const result = await act('connect-apply', { preview_id: preview.preview_id });
+  const appliedId = result.client_id || previewId;
   $('config-backup').value = result.backup_id;
   $('connect-apply').disabled = true;
   await refresh();
-  const client = state.clients.find(c => c.id === selectedClient);
+  if (appliedId) selectedClient = appliedId;
+  const client = state.clients.find(c => c.id === appliedId);
   showVerification(client || { verification: result.verification });
-  tell('已连接。重新打开这个 AI，把下面那段话发给它试试。', 'ok');
+  tell('已连接。先把下面这个 AI 完全退出再重新打开，把下面那段话发给它试试。', 'ok');
 });
 
 $('copy').onclick = () => run(async () => {
@@ -1828,10 +1835,16 @@ $('check').onclick = () => run(async () => {
   showVerification(client);
 });
 $('config-restore').onclick = () => run(async () => {
-  await act('restore-config', { backup_id: $('config-backup').value });
+  // The backup names the connection whose config it restores, so that - not the
+  // card clicked last - is the one whose verification box may be refreshed.
+  const restored = await act('restore-config', { backup_id: $('config-backup').value });
   await refresh();
-  const client = state.clients.find(c => c.id === selectedClient);
-  if (!$('verify-step').hidden) showVerification(client);
+  const clientId = restored.client_id || selectedClient;
+  if (clientId) selectedClient = clientId;
+  if (!$('verify-step').hidden) {
+    const client = state.clients.find(c => c.id === clientId);
+    showVerification(client || { verification: restored.verification });
+  }
   tell('已找回原来的设置。', 'ok');
 });
 

@@ -4,6 +4,10 @@ These tests assert the same Chinese labels and hints the connection page shows.
 Nothing here inspects a credential or judges answer quality.
 """
 import json
+import shutil
+import sqlite3
+import subprocess
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -12,6 +16,8 @@ from fastapi.testclient import TestClient
 from pac import connections
 from pac.profile import Store
 from pac.web import create_app
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 def login(client):
@@ -195,3 +201,255 @@ def test_old_read_before_rewrite_is_not_this_round(tmp_path):
     assert status['state'] == 'config_written'
     assert status['label'] == '配置已写入'
     assert row['last_read_at'] == '2026-01-01T00:00:00+00:00'
+
+
+# --------------------------------------------------------------------------- #
+# The three ways the first-connection verdict used to come out wrong
+# --------------------------------------------------------------------------- #
+
+@pytest.fixture
+def round_root(tmp_path):
+    """A data directory whose client home and credentials are both synthetic."""
+    return tmp_path / 'data'
+
+
+@pytest.fixture
+def round_client(round_root):
+    return TestClient(create_app(round_root, 'test-local-secret', test_mode=True),
+                      base_url='http://127.0.0.1:8798')
+
+
+def preview_connection(client, headers, name='claude-code'):
+    response = client.post('/api/action/connect-preview', json={
+        'client': name, 'can_write': True, 'categories': ['profile.background'],
+    }, headers=headers)
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def apply_preview(client, headers, preview_id):
+    response = client.post('/api/action/connect-apply',
+                           json={'preview_id': preview_id}, headers=headers)
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def read_as_client(root, client_id):
+    """A real read through the connection's own credential, as the AI would do."""
+    token = (Path(root) / 'credentials' / (client_id + '.key')).read_text(
+        encoding='utf-8').strip()
+    Store(root).profile(token)
+
+
+def verification_of(client, client_id):
+    return next(c['verification'] for c in client.get('/api/state').json()['clients']
+                if c['id'] == client_id)
+
+
+def test_apply_names_the_connection_it_wrote(round_client, round_root):
+    """Bug: writing A could show B's older success in the verification box.
+
+    The page used to fill that box from `selectedClient`, which every connection
+    card rewrites when its own "试试它是否认识我" is clicked. This pins the
+    server half of the contract: the write answers for the connection it wrote.
+    """
+    headers = login(round_client)
+    first = preview_connection(round_client, headers)
+    applied_first = apply_preview(round_client, headers, first['preview_id'])
+    read_as_client(round_root, first['client_id'])
+    assert verification_of(round_client, first['client_id'])['state'] == 'read_this_round'
+
+    # The owner now previews a second connection and confirms it while the first
+    # connection's card was the last thing clicked.
+    second = preview_connection(round_client, headers, 'codex')
+    applied_second = apply_preview(round_client, headers, second['preview_id'])
+
+    assert applied_second['client_id'] == second['client_id']
+    assert applied_second['verification']['state'] == 'config_written'
+    assert applied_second['verification']['label'] == '配置已写入'
+    assert connections.RESTART_HINT in applied_second['verification']['hints']
+    # A's own round is still pending; B keeps the read it really had.
+    assert verification_of(round_client, second['client_id'])['state'] == 'config_written'
+    assert verification_of(round_client, first['client_id'])['state'] == 'read_this_round'
+    assert applied_first['backup_id'] != applied_second['backup_id']
+
+
+def test_the_apply_handler_pins_the_connection_it_wrote():
+    """The browser side of the same bug, pinned at its cause.
+
+    A behaviour test for this needs a browser; the intent is that the id comes
+    from the preview (and the server's answer), never from a card-clicked global.
+    """
+    source = (ROOT / 'pac' / 'static' / 'app.js').read_text(encoding='utf-8')
+    handler = source.split("$('connect-apply').onclick", 1)[1].split("$('copy').onclick", 1)[0]
+    assert 'preview.client_id' in handler, 'the written connection is the preview one'
+    assert 'result.client_id' in handler, 'the server names the connection it wrote'
+    assert 'find(c => c.id === selectedClient)' not in handler, \
+        'a card click must not decide which connection the write answers for'
+
+
+APPLY_HARNESS = r"""
+const vm = require('node:vm');
+const fs = require('node:fs');
+const app = fs.readFileSync('pac/static/app.js', 'utf8');
+const elements = new Map();
+const $ = id => { if (!elements.has(id)) elements.set(id, { scrollIntoView() {} }); return elements.get(id); };
+const el = (tag, text, parent) => { const node = { tag, text, children: [] }; (parent.children ??= []).push(node); return node; };
+const clear = node => (node.children = [], node);
+const ver = (state, label) => ({ state, label, detail: 'detail', stuck_at: 'step', hints: [] });
+const a = { id: 'A', verification: ver('config_written', 'CONFIG_WRITTEN_A') };
+const b = { id: 'B', verification: ver('read_this_round', 'READ_THIS_ROUND_B') };
+const ctx = {
+  $, clear, el, state: { clients: [a, b] }, refresh: async () => {}, run: f => f(), tell() {},
+  act: async (action, data) => {
+    if (action !== 'connect-apply' || data.preview_id !== 'preview-A') throw Error('wrong apply');
+    return { client_id: 'A', verification: a.verification, backup_id: 'backup-A' };
+  },
+};
+vm.createContext(ctx);
+const slice = (from, to) => app.slice(app.indexOf(from), app.indexOf(to));
+vm.runInContext(slice('function verificationTone', 'function renderClients')
+  + 'let preview = { preview_id: "preview-A", client_id: "A" }; let selectedClient = "A";', ctx);
+vm.runInContext(slice("$('connect-apply').onclick", "$('copy').onclick"), ctx);
+// The owner previews A, clicks B's "试试它是否认识我", then confirms A.
+vm.runInContext('selectedClient = "B"; showVerification(state.clients[1]);', ctx);
+$('connect-apply').onclick().then(() => {
+  const shown = $('verify-status').children[0].children[0].text;
+  console.log(JSON.stringify({ applied: 'A', shown, backup: $('config-backup').value }));
+  process.exit(shown === 'CONFIG_WRITTEN_A' && $('config-backup').value === 'backup-A' ? 0 : 1);
+});
+"""
+
+
+def test_the_page_shows_the_written_connection_even_after_clicking_another(
+        tmp_path, capsys):
+    """Runs the real apply handler: a click on B must not relabel A's write."""
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('node is not installed; the source check above still applies')
+    harness = tmp_path / 'apply_harness.cjs'
+    harness.write_text(APPLY_HARNESS, encoding='utf-8')
+    try:
+        done = subprocess.run([node, str(harness)], cwd=str(ROOT),
+                              capture_output=True, text=True, timeout=120)
+    except OSError as error:
+        pytest.skip(f'node cannot be started here: {error}')
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert '"shown":"CONFIG_WRITTEN_A"' in done.stdout.replace(' ', '')
+
+
+def test_read_landing_right_after_the_write_counts_for_this_round(
+        round_client, round_root, monkeypatch):
+    """Bug: the round started at the save, so a read a few ms earlier was lost.
+
+    The reproduction inserts a real read between the file write and the moment
+    the app saves the round's start - exactly what a fast client does.
+    """
+    headers = login(round_client)
+    preview = preview_connection(round_client, headers)
+    original = connections.apply
+    interleaved = {}
+
+    def apply_then_read(*args, **kwargs):
+        result = original(*args, **kwargs)
+        assert Path(result['target']).is_file()
+        read_as_client(round_root, preview['client_id'])
+        interleaved['read'] = True
+        return result
+
+    monkeypatch.setattr(connections, 'apply', apply_then_read)
+    applied = apply_preview(round_client, headers, preview['preview_id'])
+    assert interleaved.get('read'), 'the reproduction must actually insert a read'
+
+    assert applied['verification']['state'] == 'read_this_round'
+    assert applied['verification']['label'] == '本轮收到读取'
+    row = verification_of(round_client, preview['client_id'])
+    assert row['state'] == 'read_this_round'
+    assert row['label'] == '本轮收到读取'
+    assert row['read_this_round'] is True
+    # The round starts at the write itself, so the read cannot precede it.
+    assert (datetime.fromisoformat(row['baseline_at'])
+            <= datetime.fromisoformat(row['last_read_at']))
+
+
+def test_restore_closes_the_round_instead_of_keeping_the_old_success(
+        round_client, round_root):
+    """Bug: after a rollback the target file was gone but the page still said
+    "本轮收到读取", because only the written flag was dropped."""
+    headers = login(round_client)
+    preview = preview_connection(round_client, headers)
+    applied = apply_preview(round_client, headers, preview['preview_id'])
+    read_as_client(round_root, preview['client_id'])
+    assert verification_of(round_client, preview['client_id'])['state'] == 'read_this_round'
+
+    restored = round_client.post('/api/action/restore-config', json={
+        'backup_id': applied['backup_id']}, headers=headers)
+    assert restored.status_code == 200
+    assert not Path(applied['target']).exists()
+
+    body = restored.json()
+    assert body['client_id'] == preview['client_id']
+    assert body['verification']['state'] == 'not_read'
+    assert body['verification']['config_written'] is False
+
+    row = verification_of(round_client, preview['client_id'])
+    assert row['state'] == 'not_read'
+    assert row['label'] == '还未读'
+    assert row['read_this_round'] is False
+    assert row['config_written'] is False
+    assert row['target'] is None
+    assert connections.ROLLBACK_HINT in row['hints']
+    assert row['stuck_at'] == '卡在“配置是否已经写入”这一步。'
+
+
+def test_a_read_after_the_rollback_does_not_reopen_the_round(round_client, round_root):
+    """A rollback ends the round; only a new write starts another one."""
+    headers = login(round_client)
+    preview = preview_connection(round_client, headers)
+    applied = apply_preview(round_client, headers, preview['preview_id'])
+    read_as_client(round_root, preview['client_id'])
+    round_client.post('/api/action/restore-config',
+                      json={'backup_id': applied['backup_id']}, headers=headers)
+
+    read_as_client(round_root, preview['client_id'])
+    row = verification_of(round_client, preview['client_id'])
+    assert row['state'] == 'not_read'
+    assert row['read_this_round'] is False
+    assert row['config_written'] is False
+
+
+def test_an_old_database_keeps_its_rows_and_gains_the_rollback_marker(tmp_path):
+    """`CREATE TABLE IF NOT EXISTS` cannot add a column, so the older table is
+    upgraded in place; no verification row is thrown away to get the flag."""
+    root = tmp_path / 'data'
+    store = Store(root)
+    connected = store.connect_user('codex')
+    store.mark_config_written(connected['id'], str(tmp_path / 'config.toml'), 'b' * 32)
+    # Rebuild the table the way an e8dee70 database has it: no `restored_at`.
+    with sqlite3.connect(root / 'memory.sqlite3') as db:
+        db.execute('DROP TABLE verify_state')
+        db.execute('CREATE TABLE verify_state(client TEXT PRIMARY KEY,'
+                   'baseline_at TEXT NOT NULL,target TEXT,backup_id TEXT)')
+        db.execute('INSERT INTO verify_state VALUES(?,?,?,?)',
+                   (connected['id'], '2026-01-02T00:00:00+00:00', str(tmp_path / 'config.toml'), 'b' * 32))
+
+    reopened = Store(root)
+    row = next(c for c in reopened.clients() if c['id'] == connected['id'])
+    assert row['verify']['baseline_at'] == '2026-01-02T00:00:00+00:00'
+    assert row['verify']['restored_at'] is None
+    assert connections.verification(row)['state'] == 'config_written'
+
+
+def test_the_main_step_asks_for_a_full_restart_not_a_new_conversation():
+    """Item: the step copy contradicted its own restart hint."""
+    html = (ROOT / 'pac' / 'static' / 'index.html').read_text(encoding='utf-8')
+    step = html.split('id="verify-step"', 1)[1].split('id="verify-status"', 1)[0]
+    assert '开始一次新对话' not in step
+    assert '完全退出' in step
+    assert '重新打开' in step
+    assert '开始一次新对话' not in html
+    # The hint and the step must not give different instructions.
+    assert '完全退出' in connections.RESTART_HINT
+    assert '只开一个新对话往往不够' in connections.RESTART_HINT
+    assert '只开一个新对话通常不够' in step
+

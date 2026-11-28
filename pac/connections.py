@@ -8,7 +8,7 @@ the quality of what the AI answered.
 import hashlib
 import json
 import os
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 import sys
 import uuid
@@ -113,10 +113,17 @@ def apply(root, preview):
     record = {'target': str(target), 'existed': target.exists(), 'before': old,
               'after_sha256': hashlib.sha256(preview['content'].encode()).hexdigest()}
     atomic_write(folder / (identifier + '.json'), json.dumps(record, ensure_ascii=False))
+    # Date the round from the moment the config changes, not from whenever the
+    # caller saves that fact. A client can read the new config a few
+    # milliseconds later; a start recorded after that read would leave the read
+    # out of the round it belongs to. Anything the new file causes is therefore
+    # at or after this timestamp.
+    written_at = datetime.now(timezone.utc).isoformat()
     atomic_write(target, preview['content'])
     # `config_written` says only what this function knows for certain: the file
     # is now on disk. A read is a separate fact, recorded by the AI's own call.
-    return {'backup_id': identifier, 'status': 'config_written', 'target': str(target)}
+    return {'backup_id': identifier, 'status': 'config_written', 'target': str(target),
+            'written_at': written_at}
 
 
 def restore(root, identifier):
@@ -149,6 +156,8 @@ RESTART_HINT = ('先把客户端完全退出再重新打开：新写入的连接
 SAME_NAME_HINT = ('如果项目文件夹里也有一份同名 personal-context 配置（Codex 看 .codex/config.toml，'
                   'Claude Code 看 .mcp.json），客户端可能优先读项目里的那一份。')
 RECHECK_HINT = '确认之后再点一次“看看是否读到了”。'
+ROLLBACK_HINT = ('这次写入的设置已经找回原来的版本，本轮验证到这里就结束了；'
+                 '要重新验证，请再走一次“添加一个 AI”。')
 
 #: Where a client looks for a project-level config, relative to the project root.
 PROJECT_CONFIG = {'codex': Path('.codex') / 'config.toml',
@@ -223,13 +232,19 @@ def verification(client, duplicates=()):
     """
     record = client.get('verify') or {}
     baseline = record.get('baseline_at')
+    restored = record.get('restored_at')
     round_start = baseline or client.get('created_at')
     last_read = client.get('last_read_at')
-    # `config_written` means this round actually wrote a file. A connection that
-    # only has the start marker (the config write failed or never ran) is not
-    # in that state and must not be shown as if a test were pending.
-    written = bool(record.get('target'))
-    if read_since(round_start, last_read):
+    # `config_written` means this round actually wrote a file, and that the file
+    # is still in place. A connection that only has the start marker (the config
+    # write failed or never ran) is not in that state and must not be shown as
+    # if a test were pending.
+    written = bool(record.get('target')) and not restored
+    if restored:
+        # The write this round was checking was rolled back, so no read from
+        # that round proves anything about a config that is no longer there.
+        state = 'not_read'
+    elif read_since(round_start, last_read):
         state = 'read_this_round'
     elif written:
         state = 'config_written'
@@ -249,11 +264,16 @@ def verification(client, duplicates=()):
         stuck_at = '卡在“等客户端实际读取”这一步。'
         hints = [RESTART_HINT, SAME_NAME_HINT, RECHECK_HINT]
     else:
-        detail = ('这次连接建立后，配置还没有确认写入，也还没有收到读取。'
-                  if baseline else '这个连接还没有读取记录，也没有找到本轮验证的起点。')
+        if restored:
+            detail = '这次写入的设置已经找回原来的版本，本轮验证结束了。'
+        elif baseline:
+            detail = '这次连接建立后，配置还没有确认写入，也还没有收到读取。'
+        else:
+            detail = '这个连接还没有读取记录，也没有找到本轮验证的起点。'
         stuck_at = '卡在“配置是否已经写入”这一步。'
-        hints = ['请重新走一次“添加一个 AI”，确认后再按下面的提示操作。',
-                 RESTART_HINT, SAME_NAME_HINT, RECHECK_HINT]
+        hints = ([ROLLBACK_HINT] if restored else []) + [
+            '请重新走一次“添加一个 AI”，确认后再按下面的提示操作。',
+            RESTART_HINT, SAME_NAME_HINT, RECHECK_HINT]
     if duplicate_paths:
         hints.insert(0, '这些项目里也有同名个人上下文配置，客户端可能优先读它们：'
                         + '、'.join(duplicate_paths) + '。')
@@ -262,4 +282,5 @@ def verification(client, duplicates=()):
             'baseline_at': baseline, 'last_read_at': last_read,
             'read_this_round': state == 'read_this_round',
             'config_written': written, 'target': target,
+            'restored_at': restored,
             'same_name_configs': duplicate_paths}
