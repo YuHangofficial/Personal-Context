@@ -424,11 +424,12 @@ def create_app(root, login_secret, port=8798, test_mode=False, launch_ticket=Non
             # The file is on disk - only now record this round's start, so a
             # read from an earlier connection can never be mistaken for a
             # successful test of what was just written. The start itself is the
-            # moment `apply` replaced the file (`written_at`), not this save: a
-            # client can read the new config milliseconds after the write, and
-            # dating the round from here would drop that read. Recording it is a
-            # separate step: if it fails the config is still written, so the
-            # connection must not be revoked and the caller must see the error.
+            # instant `apply` finished replacing the file (`written_at`), not
+            # this save: a client can read the new config milliseconds after
+            # the write, and dating the round from here would drop that read.
+            # Recording it is a separate step: if it fails the config is still
+            # written, so the connection must not be revoked and the caller
+            # must see the error.
             store.mark_config_written(connection['id'], result['target'], result['backup_id'],
                                       baseline_at=result.get('written_at'))
             folders = project_folders()

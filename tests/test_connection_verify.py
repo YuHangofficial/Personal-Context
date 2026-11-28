@@ -70,6 +70,30 @@ def test_verification_three_states_and_hints():
     assert not_written['state'] == 'not_read'
     assert not_written['label'] == '还未读'
     assert not_written['stuck_at'] == '卡在“配置是否已经写入”这一步。'
+    assert connections.RESTART_HINT in not_written['hints']
+
+    rolled_back = {
+        'name': 'codex',
+        'created_at': '2026-01-01T00:00:00+00:00',
+        'last_read_at': '2026-01-03T00:00:00+00:00',
+        'verify': {
+            'baseline_at': '2026-01-02T00:00:00+00:00',
+            'target': None,
+            'backup_id': 'b1',
+            'restored_at': '2026-01-04T00:00:00+00:00',
+        },
+    }
+    closed = connections.verification(rolled_back, [r'C:\Users\demo\repo\.codex\config.toml'])
+    assert closed['state'] == 'not_read'
+    assert closed['label'] == '还未读'
+    assert closed['config_written'] is False
+    assert closed['stuck_at'] == '本轮验证已结束：设置已找回。'
+    assert closed['hints'] == [connections.ROLLBACK_HINT]
+    assert connections.RESTART_HINT not in closed['hints']
+    assert connections.SAME_NAME_HINT not in closed['hints']
+    # Paths stay in the payload for diagnostics; they must not look like a live
+    # "why has it not read" tip after the write was rolled back.
+    assert closed['same_name_configs'] == [r'C:\Users\demo\repo\.codex\config.toml']
 
 
 def test_same_name_configs_lists_shadowing_project_files(tmp_path):
@@ -175,12 +199,19 @@ def test_restore_drops_written_claim_and_same_name_hint_appears(app_client, tmp_
     restored = app_client.post('/api/action/restore-config', json={
         'backup_id': applied['backup_id']}, headers=headers)
     assert restored.status_code == 200
+    body = restored.json()
+    assert body['client_id'] == preview['client_id']
+    assert body['verification']['state'] == 'not_read'
+    assert body['verification']['stuck_at'] == '本轮验证已结束：设置已找回。'
+    assert connections.ROLLBACK_HINT in body['verification']['hints']
+    assert connections.RESTART_HINT not in body['verification']['hints']
     row = next(c for c in app_client.get('/api/state').json()['clients']
                if c['id'] == preview['client_id'])
     assert row['verification']['state'] == 'not_read'
     assert row['verification']['label'] == '还未读'
     assert row['verification']['config_written'] is False
-    assert row['verification']['stuck_at'] == '卡在“配置是否已经写入”这一步。'
+    assert row['verification']['stuck_at'] == '本轮验证已结束：设置已找回。'
+    assert row['verification']['restored_at']
 
 
 def test_old_read_before_rewrite_is_not_this_round(tmp_path):
@@ -288,6 +319,36 @@ def test_the_apply_handler_pins_the_connection_it_wrote():
         'a card click must not decide which connection the write answers for'
 
 
+def test_the_restore_handler_pins_the_connection_it_rolled_back():
+    """Same class of bug on rollback: the backup, not the last card click."""
+    source = (ROOT / 'pac' / 'static' / 'app.js').read_text(encoding='utf-8')
+    handler = source.split("$('config-restore').onclick", 1)[1].split(
+        '/* ── External sources', 1)[0]
+    assert 'restored.client_id' in handler, 'the server names the rolled-back connection'
+    assert 'find(c => c.id === selectedClient)' not in handler, \
+        'a card click must not decide which connection the restore answers for'
+    assert '本轮验证已结束' in handler
+    assert '不再让它读取' in handler
+
+
+def test_tweaking_the_add_form_keeps_the_open_verification_target():
+    """Changing the add-AI form must not forget which connection is being checked."""
+    source = (ROOT / 'pac' / 'static' / 'app.js').read_text(encoding='utf-8')
+    invalidate = source.split('function invalidatePreview()', 1)[1].split(
+        "$('client').onchange", 1)[0]
+    assert 'selectedClient = null' not in invalidate
+    assert 'preview = null' in invalidate
+
+
+def test_check_falls_back_to_the_only_active_connection_or_asks():
+    """Without a pinned card, check may use the sole active connection — never silence."""
+    source = (ROOT / 'pac' / 'static' / 'app.js').read_text(encoding='utf-8')
+    handler = source.split("$('check').onclick", 1)[1].split(
+        "$('config-restore').onclick", 1)[0]
+    assert 'active.length === 1' in handler
+    assert '试试它是否认识我' in handler
+
+
 APPLY_HARNESS = r"""
 const vm = require('node:vm');
 const fs = require('node:fs');
@@ -336,6 +397,61 @@ def test_the_page_shows_the_written_connection_even_after_clicking_another(
         pytest.skip(f'node cannot be started here: {error}')
     assert done.returncode == 0, done.stdout + done.stderr
     assert '"shown":"CONFIG_WRITTEN_A"' in done.stdout.replace(' ', '')
+
+
+RESTORE_HARNESS = r"""
+const vm = require('node:vm');
+const fs = require('node:fs');
+const app = fs.readFileSync('pac/static/app.js', 'utf8');
+const elements = new Map();
+const $ = id => { if (!elements.has(id)) elements.set(id, {
+  scrollIntoView() {}, hidden: id === 'verify-step' ? false : undefined, value: '',
+}); return elements.get(id); };
+const el = (tag, text, parent) => { const node = { tag, text, children: [] }; (parent.children ??= []).push(node); return node; };
+const clear = node => (node.children = [], node);
+const ver = (state, label) => ({ state, label, detail: 'detail', stuck_at: 'step', hints: [] });
+const a = { id: 'A', verification: ver('not_read', 'RESTORED_A') };
+const b = { id: 'B', verification: ver('read_this_round', 'READ_THIS_ROUND_B') };
+$('config-backup').value = 'backup-A';
+$('verify-step').hidden = false;
+const ctx = {
+  $, clear, el, state: { clients: [a, b] }, refresh: async () => {}, run: f => f(), tell() {},
+  act: async (action, data) => {
+    if (action !== 'restore-config' || data.backup_id !== 'backup-A') throw Error('wrong restore');
+    return { client_id: 'A', verification: a.verification };
+  },
+};
+vm.createContext(ctx);
+const slice = (from, to) => app.slice(app.indexOf(from), app.indexOf(to));
+vm.runInContext(slice('function verificationTone', 'function renderClients')
+  + 'let preview = null; let selectedClient = "A";', ctx);
+vm.runInContext(slice("$('config-restore').onclick", '/* ── External sources'), ctx);
+// The owner restores A's backup after clicking B's "试试它是否认识我".
+vm.runInContext('selectedClient = "B"; showVerification(state.clients[1]);', ctx);
+$('config-restore').onclick().then(() => {
+  const shown = $('verify-status').children[0].children[0].text;
+  const selected = vm.runInContext('selectedClient', ctx);
+  console.log(JSON.stringify({ restored: 'A', shown, selected }));
+  process.exit(shown === 'RESTORED_A' && selected === 'A' ? 0 : 1);
+});
+"""
+
+
+def test_the_page_shows_the_restored_connection_even_after_clicking_another(
+        tmp_path):
+    """Runs the real restore handler: a click on B must not relabel A's rollback."""
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('node is not installed; the source check above still applies')
+    harness = tmp_path / 'restore_harness.cjs'
+    harness.write_text(RESTORE_HARNESS, encoding='utf-8')
+    try:
+        done = subprocess.run([node, str(harness)], cwd=str(ROOT),
+                              capture_output=True, text=True, timeout=120)
+    except OSError as error:
+        pytest.skip(f'node cannot be started here: {error}')
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert '"shown":"RESTORED_A"' in done.stdout.replace(' ', '')
 
 
 def test_read_landing_right_after_the_write_counts_for_this_round(
@@ -399,7 +515,8 @@ def test_restore_closes_the_round_instead_of_keeping_the_old_success(
     assert row['config_written'] is False
     assert row['target'] is None
     assert connections.ROLLBACK_HINT in row['hints']
-    assert row['stuck_at'] == '卡在“配置是否已经写入”这一步。'
+    assert connections.RESTART_HINT not in row['hints']
+    assert row['stuck_at'] == '本轮验证已结束：设置已找回。'
 
 
 def test_a_read_after_the_rollback_does_not_reopen_the_round(round_client, round_root):
@@ -416,6 +533,76 @@ def test_a_read_after_the_rollback_does_not_reopen_the_round(round_client, round
     assert row['state'] == 'not_read'
     assert row['read_this_round'] is False
     assert row['config_written'] is False
+
+
+def test_re_add_after_restore_needs_revoke_first(round_client, round_root):
+    """Rollback leaves the connection active; '添加一个 AI' is blocked until revoke."""
+    headers = login(round_client)
+    preview = preview_connection(round_client, headers)
+    applied = apply_preview(round_client, headers, preview['preview_id'])
+    restored = round_client.post('/api/action/restore-config',
+                                 json={'backup_id': applied['backup_id']}, headers=headers)
+    assert restored.status_code == 200
+    assert '不再让它读取' in connections.ROLLBACK_HINT
+    assert connections.ROLLBACK_HINT in restored.json()['verification']['hints']
+
+    blocked = round_client.post('/api/action/connect-preview', json={
+        'client': 'claude-code', 'can_write': True,
+        'categories': ['profile.background'],
+    }, headers=headers)
+    assert blocked.status_code == 400
+    assert '已连接' in blocked.json()['error']
+
+    assert round_client.post('/api/action/revoke', json={'id': preview['client_id']},
+                             headers=headers).status_code == 200
+    again = preview_connection(round_client, headers)
+    assert again['client_id'] != preview['client_id']
+    second = apply_preview(round_client, headers, again['preview_id'])
+    assert second['verification']['state'] == 'config_written'
+    assert second['verification']['restored_at'] is None
+
+
+def test_a_new_write_after_rollback_reopens_the_round(round_root):
+    """Only another config write clears restored_at and starts a fresh wait.
+
+    The page's "添加一个 AI" path creates a new connection id after a revoke; the
+    store contract that matters here is the same row: a later write must reopen
+    that round and leave the pre-rollback read outside it.
+    """
+    store = Store(round_root)
+    connected = store.connect_user('claude-code')
+    keys = round_root / 'credentials'
+    keys.mkdir(parents=True)
+    (keys / (connected['id'] + '.key')).write_text(connected['token'], encoding='utf-8')
+    home = round_root / 'home'
+    home.mkdir()
+    planned = connections.plan(round_root, 'claude-code', None, connected['id'],
+                               user_level=True, home=home)
+    first = connections.apply(round_root, planned)
+    store.mark_config_written(connected['id'], first['target'], first['backup_id'],
+                              baseline_at=first['written_at'])
+    read_as_client(round_root, connected['id'])
+    store.mark_config_restored(first['backup_id'])
+    closed = next(c for c in store.clients() if c['id'] == connected['id'])
+    assert connections.verification(closed)['state'] == 'not_read'
+    assert closed['verify']['restored_at']
+
+    planned_again = connections.plan(round_root, 'claude-code', None, connected['id'],
+                                     user_level=True, home=home)
+    second = connections.apply(round_root, planned_again)
+    store.mark_config_written(connected['id'], second['target'], second['backup_id'],
+                              baseline_at=second['written_at'])
+    row = next(c for c in store.clients() if c['id'] == connected['id'])
+    status = connections.verification(row)
+    assert row['verify']['restored_at'] is None
+    assert status['state'] == 'config_written'
+    assert status['label'] == '配置已写入'
+    assert status['restored_at'] is None
+    assert connections.RESTART_HINT in status['hints']
+    assert connections.ROLLBACK_HINT not in status['hints']
+    # The read from the closed round must not skip the new wait.
+    assert status['read_this_round'] is False
+    assert row['last_read_at'] is not None
 
 
 def test_an_old_database_keeps_its_rows_and_gains_the_rollback_marker(tmp_path):

@@ -113,13 +113,12 @@ def apply(root, preview):
     record = {'target': str(target), 'existed': target.exists(), 'before': old,
               'after_sha256': hashlib.sha256(preview['content'].encode()).hexdigest()}
     atomic_write(folder / (identifier + '.json'), json.dumps(record, ensure_ascii=False))
-    # Date the round from the moment the config changes, not from whenever the
-    # caller saves that fact. A client can read the new config a few
-    # milliseconds later; a start recorded after that read would leave the read
-    # out of the round it belongs to. Anything the new file causes is therefore
-    # at or after this timestamp.
-    written_at = datetime.now(timezone.utc).isoformat()
+    # Date the round from the moment the new bytes are on disk, not from
+    # whenever the caller later saves that fact. A client can read the new
+    # config a few milliseconds later; a start recorded after that read would
+    # leave the read out of the round it belongs to.
     atomic_write(target, preview['content'])
+    written_at = datetime.now(timezone.utc).isoformat()
     # `config_written` says only what this function knows for certain: the file
     # is now on disk. A read is a separate fact, recorded by the AI's own call.
     return {'backup_id': identifier, 'status': 'config_written', 'target': str(target),
@@ -157,7 +156,7 @@ SAME_NAME_HINT = ('如果项目文件夹里也有一份同名 personal-context �
                   'Claude Code 看 .mcp.json），客户端可能优先读项目里的那一份。')
 RECHECK_HINT = '确认之后再点一次“看看是否读到了”。'
 ROLLBACK_HINT = ('这次写入的设置已经找回原来的版本，本轮验证到这里就结束了；'
-                 '要重新验证，请再走一次“添加一个 AI”。')
+                 '要重新验证，请先点“不再让它读取”，再重新“添加一个 AI”并确认连接。')
 
 #: Where a client looks for a project-level config, relative to the project root.
 PROJECT_CONFIG = {'codex': Path('.codex') / 'config.toml',
@@ -263,18 +262,26 @@ def verification(client, duplicates=()):
         detail = '本轮已经写入了配置，但还没有收到读取。'
         stuck_at = '卡在“等客户端实际读取”这一步。'
         hints = [RESTART_HINT, SAME_NAME_HINT, RECHECK_HINT]
+    elif restored:
+        # A closed round is finished, not stuck waiting for a write. Restart and
+        # same-name hints belong to an open "config_written" wait; after a
+        # rollback the only next step is to write again.
+        detail = '这次写入的设置已经找回原来的版本，本轮验证结束了。'
+        stuck_at = '本轮验证已结束：设置已找回。'
+        hints = [ROLLBACK_HINT]
     else:
-        if restored:
-            detail = '这次写入的设置已经找回原来的版本，本轮验证结束了。'
-        elif baseline:
+        if baseline:
             detail = '这次连接建立后，配置还没有确认写入，也还没有收到读取。'
         else:
             detail = '这个连接还没有读取记录，也没有找到本轮验证的起点。'
         stuck_at = '卡在“配置是否已经写入”这一步。'
-        hints = ([ROLLBACK_HINT] if restored else []) + [
+        hints = [
             '请重新走一次“添加一个 AI”，确认后再按下面的提示操作。',
             RESTART_HINT, SAME_NAME_HINT, RECHECK_HINT]
-    if duplicate_paths:
+    # Same-name project files only matter while a written config is still in
+    # place and might be shadowed. A rolled-back round has nothing left to
+    # shadow.
+    if duplicate_paths and not restored:
         hints.insert(0, '这些项目里也有同名个人上下文配置，客户端可能优先读它们：'
                         + '、'.join(duplicate_paths) + '。')
     return {'state': state, 'label': VERIFY_LABELS[state], 'detail': detail,

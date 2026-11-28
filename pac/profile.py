@@ -81,7 +81,7 @@ class Store(LegacyStore):
         config path and the backup id are kept - never the credential.
 
         `baseline_at` is the moment the file on disk actually changed, which the
-        caller takes before writing it. Saving this row happens later, and a
+        caller takes right after writing it. Saving this row happens later, and a
         client can read the new config within milliseconds of the write: dating
         the round from this save would drop exactly those reads from the round
         they belong to.

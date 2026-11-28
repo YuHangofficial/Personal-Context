@@ -1797,8 +1797,11 @@ $('connect-preview').onclick = () => run(async () => {
 });
 
 function invalidatePreview() {
+  // Drop only the unfinished preview. `selectedClient` still names the
+  // connection whose verification box is open (or was last written), so
+  // "看看是否读到了" keeps asking about that connection when the owner
+  // tweaks the add-AI form afterwards.
   preview = null;
-  selectedClient = null;
   $('connection-preview').hidden = true;
 }
 $('client').onchange = invalidatePreview;
@@ -1829,9 +1832,18 @@ $('copy').onclick = () => run(async () => {
 });
 $('check').onclick = () => run(async () => {
   await refresh();
-  const client = state.clients.find(c => c.id === selectedClient);
+  let client = state.clients.find(c => c.id === selectedClient);
   // Prefer the round-scoped verification over a bare last_read_at: an old read
   // must not look like a successful test of the config just written.
+  if (!client) {
+    const active = (state.clients || []).filter(c => !c.revoked && c.project === null);
+    if (active.length === 1) {
+      selectedClient = active[0].id;
+      client = active[0];
+    } else {
+      throw new Error('请先在连接卡片里点“试试它是否认识我”，再检查是否读到了。');
+    }
+  }
   showVerification(client);
 });
 $('config-restore').onclick = () => run(async () => {
@@ -1845,7 +1857,7 @@ $('config-restore').onclick = () => run(async () => {
     const client = state.clients.find(c => c.id === clientId);
     showVerification(client || { verification: restored.verification });
   }
-  tell('已找回原来的设置。', 'ok');
+  tell('已找回原来的设置。本轮验证已结束；要重新验证，请先点“不再让它读取”，再重新添加并确认连接。', 'ok');
 });
 
 /* ── External sources ───────────────────────────────────────────────── */
