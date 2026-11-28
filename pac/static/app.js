@@ -1703,7 +1703,8 @@ function buildCategoryCheckboxes() {
 }
 
 function verificationTone(stateName) {
-  return { read_this_round: 'ok', config_written: 'warn', not_read: 'info' }[stateName] || 'info';
+  return { read_this_round: 'ok', config_written: 'warn', not_read: 'info',
+           round_closed: 'info' }[stateName] || 'info';
 }
 
 function fillVerification(box, verification) {
@@ -1737,6 +1738,16 @@ function showVerification(client) {
 function renderClients() {
   const out = clear($('client-list'));
   const active = (state.clients || []).filter(c => !c.revoked && c.project === null);
+  // The verification box and "看看是否读到了" both follow `selectedClient`. A
+  // revoke from this page clears it, but a revoke from “AI 读取” (or any other
+  // refresh that drops the connection) used to leave the old id in place: the
+  // box kept showing a finished verdict, and the next check refused to answer
+  // even when exactly one active connection remained. Drop a target that is no
+  // longer an active connection whenever the card list is rebuilt.
+  if (selectedClient && !active.some(c => c.id === selectedClient)) {
+    selectedClient = null;
+    $('verify-step').hidden = true;
+  }
   if (!active.length) {
     el('p', '还没有 AI 能读到你的上下文。点下面的“添加一个 AI”开始。', out).className = 'hint';
   }
@@ -1832,13 +1843,19 @@ $('connect-apply').onclick = () => run(async () => {
   const previewId = preview.client_id;
   const result = await act('connect-apply', { preview_id: preview.preview_id });
   const appliedId = result.client_id || previewId;
-  $('config-backup').value = result.backup_id;
+  // Always keep the backup id from a successful write - even when recording the
+  // round in the database failed - so the owner can still restore the file.
+  if (result.backup_id) $('config-backup').value = result.backup_id;
   $('connect-apply').disabled = true;
   await refresh();
   if (appliedId) selectedClient = appliedId;
   const client = state.clients.find(c => c.id === appliedId);
   showVerification(client || { verification: result.verification });
-  tell('已连接。先把下面这个 AI 完全退出再重新打开，把下面那段话发给它试试。', 'ok');
+  if (result.round_record_failed) {
+    tell('已连接，但本轮验证记录没写上。配置已经更新；下面的备份编号仍可用来找回原设置。', 'warn');
+  } else {
+    tell('已连接。先把下面这个 AI 完全退出再重新打开，把下面那段话发给它试试。', 'ok');
+  }
 });
 
 $('copy').onclick = () => run(async () => {
@@ -1877,15 +1894,29 @@ $('check').onclick = () => run(async () => {
 $('config-restore').onclick = () => run(async () => {
   // The backup names the connection whose config it restores, so that - not the
   // card clicked last - is the one whose verification box may be refreshed.
-  const restored = await act('restore-config', { backup_id: $('config-backup').value });
+  // Pin the connection hint before any await and send it with the restore: when
+  // the write was never recorded under this backup id, the server still needs
+  // to know which open round to close. A card click during the request must not
+  // retarget that hint, and a missing server client_id must not fall back to
+  // whichever card was clicked last (that would paint "本轮已结束" on the wrong
+  // connection).
+  const fallbackId = selectedClient;
+  const restored = await act('restore-config', {
+    backup_id: $('config-backup').value,
+    client_id: fallbackId,
+  });
   await refresh();
-  const clientId = restored.client_id || selectedClient;
+  const clientId = restored.client_id;
   if (clientId) selectedClient = clientId;
-  if (!$('verify-step').hidden) {
+  if (clientId && !$('verify-step').hidden) {
     const client = state.clients.find(c => c.id === clientId);
     showVerification(client || { verification: restored.verification });
   }
-  tell('已找回原来的设置。本轮验证已结束；要重新验证，请先点“不再让它读取”，再重新添加并确认连接。', 'ok');
+  if (clientId) {
+    tell('已找回原来的设置。本轮验证已结束；要重新验证，请先点“不再让它读取”，再重新添加并确认连接。', 'ok');
+  } else {
+    tell('已找回原来的设置。但本轮验证记录没对上，请在连接卡片里确认状态。', 'warn');
+  }
 });
 
 /* ── External sources ───────────────────────────────────────────────── */

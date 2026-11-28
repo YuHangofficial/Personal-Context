@@ -430,22 +430,51 @@ def create_app(root, login_secret, port=8798, test_mode=False, launch_ticket=Non
             # `apply` even returns - and dating the round from here, or from
             # just after the write, would drop that read from the round it
             # belongs to. Recording it is a separate step: if it fails the
-            # config is still written, so the connection must not be revoked
-            # and the caller must see the error.
-            store.mark_config_written(connection['id'], result['target'], result['backup_id'],
-                                      baseline_at=result.get('written_at'))
+            # config is still written, so the connection must not be revoked.
+            # `written_at` is required: falling back to "now" here would date the
+            # round from this save and drop a read that landed during the write.
+            # Named explicitly so the page shows the connection it just wrote
+            # rather than whichever card was clicked last - even when the round
+            # record below fails and we have to synthesize the verification.
+            result['client_id'] = connection['id']
             folders = project_folders()
+            try:
+                store.mark_config_written(connection['id'], result['target'], result['backup_id'],
+                                          baseline_at=result['written_at'])
+            except Exception:
+                # One retry: a transient SQLite lock should not leave the owner
+                # without a backup id or a usable "配置已写入" box after a real
+                # write. A second failure still returns success for the write
+                # itself - the file and credential are already in place.
+                try:
+                    store.mark_config_written(connection['id'], result['target'],
+                                              result['backup_id'],
+                                              baseline_at=result['written_at'])
+                except Exception:
+                    result['round_record_failed'] = True
+                    row = next((c for c in store.clients()
+                                if c['id'] == connection['id']), None)
+                    last_read = row.get('last_read_at') if row else None
+                    result['verification'] = connections.verification(
+                        {'name': preview['client'], 'created_at': result['written_at'],
+                         'last_read_at': last_read,
+                         'verify': {'baseline_at': result['written_at'],
+                                    'target': result['target'],
+                                    'backup_id': result['backup_id']}},
+                        connections.same_name_configs(preview['client'], folders))
+                    return result
             row = next((c for c in store.clients() if c['id'] == connection['id']), None)
             if row is not None:
                 result['verification'] = verification_for(row, folders)
-            # Named explicitly so the page shows the connection it just wrote
-            # rather than whichever card was clicked last.
-            result['client_id'] = connection['id']
             return result
         elif action == 'restore-config':
             result = connections.restore(root, data['backup_id'])
             # The config the round was verifying has just been rolled back.
-            closed = store.mark_config_restored(data['backup_id'])
+            # Optional client_id covers the case where the write succeeded but
+            # the round was never recorded under this backup id: the file can
+            # still be restored, and the open connection's round should close.
+            closed = store.mark_config_restored(data['backup_id'],
+                                                client=data.get('client_id'))
             client_id = closed.get('client')
             result['client_id'] = client_id
             if client_id:

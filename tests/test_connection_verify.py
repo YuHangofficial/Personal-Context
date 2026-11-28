@@ -85,8 +85,8 @@ def test_verification_three_states_and_hints():
         },
     }
     closed = connections.verification(rolled_back, [r'C:\Users\demo\repo\.codex\config.toml'])
-    assert closed['state'] == 'not_read'
-    assert closed['label'] == '还未读'
+    assert closed['state'] == 'round_closed'
+    assert closed['label'] == '本轮已结束'
     assert closed['config_written'] is False
     assert closed['stuck_at'] == '本轮验证已结束：设置已找回。'
     assert closed['hints'] == [connections.ROLLBACK_HINT]
@@ -202,14 +202,15 @@ def test_restore_drops_written_claim_and_same_name_hint_appears(app_client, tmp_
     assert restored.status_code == 200
     body = restored.json()
     assert body['client_id'] == preview['client_id']
-    assert body['verification']['state'] == 'not_read'
+    assert body['verification']['state'] == 'round_closed'
+    assert body['verification']['label'] == '本轮已结束'
     assert body['verification']['stuck_at'] == '本轮验证已结束：设置已找回。'
     assert connections.ROLLBACK_HINT in body['verification']['hints']
     assert connections.RESTART_HINT not in body['verification']['hints']
     row = next(c for c in app_client.get('/api/state').json()['clients']
                if c['id'] == preview['client_id'])
-    assert row['verification']['state'] == 'not_read'
-    assert row['verification']['label'] == '还未读'
+    assert row['verification']['state'] == 'round_closed'
+    assert row['verification']['label'] == '本轮已结束'
     assert row['verification']['config_written'] is False
     assert row['verification']['stuck_at'] == '本轮验证已结束：设置已找回。'
     assert row['verification']['restored_at']
@@ -227,7 +228,8 @@ def test_old_read_before_rewrite_is_not_this_round(tmp_path):
     home.mkdir()
     planned = connections.plan(root, 'codex', None, connected['id'], user_level=True, home=home)
     result = connections.apply(root, planned)
-    store.mark_config_written(connected['id'], result['target'], result['backup_id'])
+    store.mark_config_written(connected['id'], result['target'], result['backup_id'],
+                              baseline_at=result['written_at'])
     row = next(c for c in store.clients() if c['id'] == connected['id'])
     status = connections.verification(row)
     assert status['state'] == 'config_written'
@@ -326,10 +328,18 @@ def test_the_restore_handler_pins_the_connection_it_rolled_back():
     handler = source.split("$('config-restore').onclick", 1)[1].split(
         '/* ── External sources', 1)[0]
     assert 'restored.client_id' in handler, 'the server names the rolled-back connection'
+    assert 'const fallbackId = selectedClient' in handler
+    assert handler.index('const fallbackId = selectedClient') < handler.index('await act('), \
+        'the connection hint must be pinned before the restore request starts'
+    assert 'client_id: fallbackId' in handler, \
+        'when the round was never recorded under the backup, the open connection closes it'
+    assert 'restored.client_id || fallbackId' not in handler, \
+        'a missing server client_id must not retarget the box via a card click'
     assert 'find(c => c.id === selectedClient)' not in handler, \
         'a card click must not decide which connection the restore answers for'
     assert '本轮验证已结束' in handler
     assert '不再让它读取' in handler
+    assert '本轮验证记录没对上' in handler
 
 
 def test_tweaking_the_add_form_keeps_the_open_verification_target():
@@ -506,12 +516,13 @@ def test_restore_closes_the_round_instead_of_keeping_the_old_success(
 
     body = restored.json()
     assert body['client_id'] == preview['client_id']
-    assert body['verification']['state'] == 'not_read'
+    assert body['verification']['state'] == 'round_closed'
+    assert body['verification']['label'] == '本轮已结束'
     assert body['verification']['config_written'] is False
 
     row = verification_of(round_client, preview['client_id'])
-    assert row['state'] == 'not_read'
-    assert row['label'] == '还未读'
+    assert row['state'] == 'round_closed'
+    assert row['label'] == '本轮已结束'
     assert row['read_this_round'] is False
     assert row['config_written'] is False
     assert row['target'] is None
@@ -531,7 +542,8 @@ def test_a_read_after_the_rollback_does_not_reopen_the_round(round_client, round
 
     read_as_client(round_root, preview['client_id'])
     row = verification_of(round_client, preview['client_id'])
-    assert row['state'] == 'not_read'
+    assert row['state'] == 'round_closed'
+    assert row['label'] == '本轮已结束'
     assert row['read_this_round'] is False
     assert row['config_written'] is False
 
@@ -585,7 +597,8 @@ def test_a_new_write_after_rollback_reopens_the_round(round_root):
     read_as_client(round_root, connected['id'])
     store.mark_config_restored(first['backup_id'])
     closed = next(c for c in store.clients() if c['id'] == connected['id'])
-    assert connections.verification(closed)['state'] == 'not_read'
+    assert connections.verification(closed)['state'] == 'round_closed'
+    assert connections.verification(closed)['label'] == '本轮已结束'
     assert closed['verify']['restored_at']
 
     planned_again = connections.plan(round_root, 'claude-code', None, connected['id'],
@@ -802,6 +815,8 @@ def test_the_check_handler_pins_its_connection_before_awaiting_the_refresh():
     assert 'c.id === targetId' in handler
     assert 'find(c => c.id === selectedClient)' not in handler, \
         'the lookup must not re-read the card-clicked global after the await'
+    assert '已经不在了' in handler, \
+        'a missing pinned connection must be reported, not replaced by another'
 
 
 PREVIEW_TARGET_HARNESS = r"""
@@ -887,5 +902,222 @@ def test_the_preview_handler_never_targets_the_unconfirmed_connection():
         'function invalidatePreview()', 1)[0]
     assert 'preview.client_id' not in handler, \
         'a preview names no connection yet, so it cannot be the check target'
+
+
+def test_connect_apply_requires_the_write_stamp():
+    """A missing written_at must not fall back to dating the round from the DB save."""
+    source = (ROOT / 'pac' / 'web.py').read_text(encoding='utf-8')
+    apply = source.split("elif action == 'connect-apply':", 1)[1].split(
+        "elif action == 'restore-config':", 1)[0]
+    assert "baseline_at=result['written_at']" in apply
+    assert 'result.get(\'written_at\')' not in apply
+    assert 'result.get("written_at")' not in apply
+
+
+def test_render_clients_drops_a_target_that_is_no_longer_active():
+    """Revoking elsewhere must not leave the check aimed at a gone connection."""
+    source = (ROOT / 'pac' / 'static' / 'app.js').read_text(encoding='utf-8')
+    body = source.split('function renderClients()', 1)[1].split(
+        "$('connect-preview').onclick", 1)[0]
+    assert 'active.some(c => c.id === selectedClient)' in body
+    assert "selectedClient = null" in body
+    assert "$('verify-step').hidden = true" in body
+
+
+STALE_TARGET_HARNESS = r"""
+const vm = require('node:vm');
+const fs = require('node:fs');
+const app = fs.readFileSync('pac/static/app.js', 'utf8');
+const elements = new Map();
+const $ = id => {
+  if (!elements.has(id)) elements.set(id, {
+    scrollIntoView() {}, children: [], hidden: false, textContent: '', value: '',
+    options: [], selectedOptions: [], disabled: false,
+  });
+  return elements.get(id);
+};
+const el = (tag, text, parent) => {
+  const node = { tag, text, children: [], className: '', onclick: null };
+  if (parent) (parent.children ??= []).push(node);
+  return node;
+};
+const clear = node => (node.children = [], node);
+const ver = (state, label) => ({ state, label, detail: 'detail', stuck_at: 'step', hints: [] });
+const a = { id: 'A', name: 'codex', project: null, revoked: 0,
+            verification: ver('read_this_round', 'READ_THIS_ROUND_A'),
+            last_read_at: null, last_saved_at: null, review: null };
+const b = { id: 'B', name: 'claude-code', project: null, revoked: 0,
+            verification: ver('config_written', 'CONFIG_WRITTEN_B'),
+            last_read_at: null, last_saved_at: null, review: null };
+const ctx = {
+  $, clear, el, state: { clients: [a, b] }, run: f => f(), tell() {},
+  absolute: () => '—', confirmAction: async () => false,
+};
+vm.createContext(ctx);
+const slice = (from, to) => app.slice(app.indexOf(from), app.indexOf(to));
+vm.runInContext(
+  'const clientName = { codex: "Codex", "claude-code": "Claude Code" };'
+  + slice('function verificationTone', "$('connect-preview').onclick")
+  + 'let preview = null; let selectedClient = "A";', ctx);
+vm.runInContext('showVerification(state.clients[0]);', ctx);
+const opened = $('verify-step').hidden;
+// A is revoked from another page; refresh rebuilds the card list without A.
+vm.runInContext('state.clients = [Object.assign({}, state.clients[0], { revoked: 1 }), state.clients[1]]; renderClients();', ctx);
+const selected = vm.runInContext('selectedClient', ctx);
+const hidden = $('verify-step').hidden;
+console.log(JSON.stringify({ opened, selected, hidden }));
+process.exit(opened === false && selected === null && hidden === true ? 0 : 1);
+"""
+
+
+def test_a_refresh_drops_the_verification_target_after_a_remote_revoke(tmp_path):
+    """Bug: revoking on “AI 读取” left the connection page aimed at a gone id.
+
+    The card list refreshes on every state pull. If the open verification target
+    is no longer an active connection, the box must close and the next check
+    must ask the owner to pick again (or use the sole remaining connection) -
+    not keep answering for a connection that can no longer read anything.
+    """
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('node is not installed; the source check above still applies')
+    harness = tmp_path / 'stale_target_harness.cjs'
+    harness.write_text(STALE_TARGET_HARNESS, encoding='utf-8')
+    try:
+        done = subprocess.run([node, str(harness)], cwd=str(ROOT),
+                              capture_output=True, text=True, timeout=120)
+    except OSError as error:
+        pytest.skip(f'node cannot be started here: {error}')
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert '"selected":null' in done.stdout.replace(' ', '')
+
+
+MISSING_TARGET_HARNESS = r"""
+const vm = require('node:vm');
+const fs = require('node:fs');
+const app = fs.readFileSync('pac/static/app.js', 'utf8');
+const elements = new Map();
+const $ = id => {
+  if (!elements.has(id)) elements.set(id, {
+    scrollIntoView() {}, children: [], hidden: false, textContent: '', value: '',
+  });
+  return elements.get(id);
+};
+const el = (tag, text, parent) => { const node = { tag, text, children: [] }; (parent.children ??= []).push(node); return node; };
+const clear = node => (node.children = [], node);
+const ver = (state, label) => ({ state, label, detail: 'detail', stuck_at: 'step', hints: [] });
+const b = { id: 'B', name: 'claude-code', project: null, revoked: 0,
+            verification: ver('read_this_round', 'READ_THIS_ROUND_B') };
+const ctx = {
+  $, clear, el, state: { clients: [b] }, run: f => f(), tell() {},
+  refresh: async () => {},
+  act: async () => { throw Error('check must not call an action'); },
+};
+vm.createContext(ctx);
+const slice = (from, to) => app.slice(app.indexOf(from), app.indexOf(to));
+vm.runInContext(slice('function verificationTone', 'function renderClients')
+  + 'let preview = null; let selectedClient = "A";', ctx);
+vm.runInContext(slice("$('check').onclick", "$('config-restore').onclick"), ctx);
+$('check').onclick().then(() => {
+  console.log(JSON.stringify({ gone: false, selected: null }));
+  process.exit(1);
+}, error => {
+  const message = String(error && error.message);
+  const selected = vm.runInContext('selectedClient', ctx);
+  // Keep the process stdout ASCII-only: Windows consoles may not decode the
+  // Chinese error text, and the return code already carries the assertion.
+  const gone = message.includes('\u8fd9\u4e2a\u8fde\u63a5\u5df2\u7ecf\u4e0d\u5728\u4e86');
+  console.log(JSON.stringify({ gone, selected }));
+  process.exit(gone && selected === 'A' ? 0 : 1);
+});
+"""
+
+
+def test_check_refuses_a_missing_pinned_connection_instead_of_another(tmp_path):
+    """Bug: a gone pinned id used to fall through to the sole remaining connection.
+
+    When the owner started the check on A, presenting B's read as the answer
+    would be the wrong-client bug again. The handler must say A is gone.
+    """
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('node is not installed; the source check above still applies')
+    harness = tmp_path / 'missing_target_harness.cjs'
+    harness.write_text(MISSING_TARGET_HARNESS, encoding='utf-8')
+    try:
+        done = subprocess.run([node, str(harness)], cwd=str(ROOT),
+                              capture_output=True, text=True, encoding='utf-8',
+                              timeout=120)
+    except OSError as error:
+        pytest.skip(f'node cannot be started here: {error}')
+    assert done.returncode == 0, (done.stdout or '') + (done.stderr or '')
+    assert '"gone":true' in (done.stdout or '').replace(' ', '')
+
+
+def test_a_failed_round_record_still_returns_the_write(round_client, round_root, monkeypatch):
+    """Bug: mark_config_written failure after a real write hid backup_id and status.
+
+    The config and credential are already on disk. A 500 left the owner unable to
+    restore from the page and showed "还未读 / 配置是否已经写入" for a file that
+    was already swapped. The response must keep the write's ids and a usable
+    配置已写入 verification; the connection must stay active.
+    """
+    headers = login(round_client)
+    preview = preview_connection(round_client, headers)
+    real_mark = Store.mark_config_written
+    calls = {'n': 0}
+
+    def always_fail(self, *args, **kwargs):
+        calls['n'] += 1
+        raise sqlite3.OperationalError('synthetic lock')
+
+    monkeypatch.setattr(Store, 'mark_config_written', always_fail)
+    applied = round_client.post('/api/action/connect-apply',
+                                json={'preview_id': preview['preview_id']},
+                                headers=headers)
+    assert applied.status_code == 200, applied.text
+    body = applied.json()
+    assert calls['n'] == 2, 'a transient failure gets one retry before giving up'
+    assert body['client_id'] == preview['client_id']
+    assert body['backup_id']
+    assert body['written_at']
+    assert body['round_record_failed'] is True
+    assert body['verification']['state'] == 'config_written'
+    assert body['verification']['label'] == '配置已写入'
+    assert body['verification']['target'] == body['target']
+    assert Path(body['target']).is_file()
+    assert (round_root / 'credentials' / (preview['client_id'] + '.key')).is_file()
+    # Connection stays; re-preview is blocked until revoke, same as a normal write.
+    blocked = round_client.post('/api/action/connect-preview', json={
+        'client': 'claude-code', 'can_write': True,
+        'categories': ['profile.background'],
+    }, headers=headers)
+    assert blocked.status_code == 400
+    assert '已连接' in blocked.json()['error']
+
+    # Restoring with the returned backup id plus the connection closes the round
+    # even though verify_state never stored that backup id.
+    monkeypatch.setattr(Store, 'mark_config_written', real_mark)
+    restored = round_client.post('/api/action/restore-config', json={
+        'backup_id': body['backup_id'], 'client_id': preview['client_id'],
+    }, headers=headers)
+    assert restored.status_code == 200
+    assert restored.json()['client_id'] == preview['client_id']
+    assert restored.json()['verification']['state'] == 'round_closed'
+    assert restored.json()['verification']['label'] == '本轮已结束'
+    assert not Path(body['target']).exists()
+
+
+def test_the_apply_handler_keeps_write_ids_when_round_recording_fails():
+    """Cheap guard: client_id is set before mark_config_written, not only after."""
+    source = (ROOT / 'pac' / 'web.py').read_text(encoding='utf-8')
+    apply = source.split("elif action == 'connect-apply':", 1)[1].split(
+        "elif action == 'restore-config':", 1)[0]
+    named = apply.index("result['client_id'] = connection['id']")
+    marked = apply.index('store.mark_config_written(')
+    assert named < marked, 'the write ids must be on the response before recording'
+    assert 'round_record_failed' in apply
+    assert 'baseline_at=result[\'written_at\']' in apply or \
+           'baseline_at=result["written_at"]' in apply
 
 

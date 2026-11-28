@@ -168,6 +168,9 @@ VERIFY_LABELS = {
     'read_this_round': '本轮收到读取',
     'config_written': '配置已写入',
     'not_read': '还未读',
+    # A rollback closes the round. Reusing "还未读" here made the card look
+    # like it was still waiting, opposite of the rollback hint below.
+    'round_closed': '本轮已结束',
 }
 
 #: Told to every connection that has not read this round. Both are things the
@@ -264,7 +267,7 @@ def verification(client, duplicates=()):
     if restored:
         # The write this round was checking was rolled back, so no read from
         # that round proves anything about a config that is no longer there.
-        state = 'not_read'
+        state = 'round_closed'
     elif read_since(round_start, last_read):
         state = 'read_this_round'
     elif written:
@@ -284,7 +287,7 @@ def verification(client, duplicates=()):
         detail = '本轮已经写入了配置，但还没有收到读取。'
         stuck_at = '卡在“等客户端实际读取”这一步。'
         hints = [RESTART_HINT, SAME_NAME_HINT, RECHECK_HINT]
-    elif restored:
+    elif state == 'round_closed':
         # A closed round is finished, not stuck waiting for a write. Restart and
         # same-name hints belong to an open "config_written" wait; after a
         # rollback the only next step is to write again.

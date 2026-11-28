@@ -99,20 +99,33 @@ class Store(LegacyStore):
                        (client, baseline_at or now(), str(target), backup_id))
         return {'status': 'config_written'}
 
-    def mark_config_restored(self, backup_id):
+    def mark_config_restored(self, backup_id, client=None):
         """Close this round after a rollback: the write it checked is gone.
 
         Dropping only the "written" part would leave the round's start in place,
         so a read that arrived before the rollback kept being counted as a
         successful test of a config that no longer exists. The round is marked
         closed instead; it reopens only when another config is written.
+
+        `client` is used when the write succeeded but the round was never stored
+        under this backup id (recording failed after the file swap). The file
+        can still be restored from the backup; closing by connection keeps the
+        page from treating an earlier read as proof of a config that is gone.
         """
         with self.db() as db:
             stored = db.execute('SELECT client FROM verify_state WHERE backup_id=?',
                                 (str(backup_id),)).fetchone()
-            db.execute('UPDATE verify_state SET target=NULL,restored_at=? WHERE backup_id=?',
-                       (now(), str(backup_id)))
-        return {'status': 'config_restored', 'client': stored['client'] if stored else None}
+            if stored:
+                db.execute('UPDATE verify_state SET target=NULL,restored_at=? WHERE backup_id=?',
+                           (now(), str(backup_id)))
+                return {'status': 'config_restored', 'client': stored['client']}
+            if client and db.execute('SELECT 1 FROM clients WHERE id=?', (client,)).fetchone():
+                db.execute('INSERT INTO verify_state(client,baseline_at,target,backup_id,restored_at) '
+                           'VALUES(?,?,NULL,?,?) ON CONFLICT(client) DO UPDATE SET '
+                           'target=NULL,backup_id=excluded.backup_id,restored_at=excluded.restored_at',
+                           (client, now(), str(backup_id), now()))
+                return {'status': 'config_restored', 'client': client}
+        return {'status': 'config_restored', 'client': None}
 
     def principal(self, token):
         with self.db() as db:
