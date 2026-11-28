@@ -25,6 +25,7 @@ class Store(LegacyStore):
                 CREATE TABLE IF NOT EXISTS profile_meta(id TEXT,version INTEGER,metadata TEXT NOT NULL,PRIMARY KEY(id,version));
                 CREATE TABLE IF NOT EXISTS recording_rules(id INTEGER PRIMARY KEY,category TEXT,keyword TEXT);
                 CREATE TABLE IF NOT EXISTS review_state(client TEXT PRIMARY KEY,last_checked_at TEXT,last_status TEXT,last_attempt_at TEXT);
+                CREATE TABLE IF NOT EXISTS verify_state(client TEXT PRIMARY KEY,baseline_at TEXT NOT NULL,target TEXT,backup_id TEXT);
                 CREATE TABLE IF NOT EXISTS client_policy(client TEXT PRIMARY KEY,can_write INTEGER NOT NULL,categories TEXT NOT NULL);
             ''')
 
@@ -50,6 +51,11 @@ class Store(LegacyStore):
             db.execute('INSERT INTO clients(id,name,project,profile,digest,revoked,created_at) VALUES(?,?,?,?,?,0,?)',
                        (identifier, name, project, 1, hashlib.sha256(token.encode()).hexdigest(), now()))
             db.execute('INSERT INTO client_policy VALUES(?,?,?)',(identifier, int(can_write), encode(categories)))
+            # The verification round starts with the connection itself: from
+            # here on, any read timestamp belongs to this test, not to an
+            # earlier connection that has since been closed.
+            db.execute('INSERT OR REPLACE INTO verify_state(client,baseline_at) VALUES(?,?)',
+                       (identifier, now()))
             self._stat(db, 'client_connected', {})
             self._config_audit(db, 'client:connect', identifier,
                                encode({'name': name, 'profile': True, 'project': project}))
@@ -60,6 +66,33 @@ class Store(LegacyStore):
     def _policy(self, db, actor):
         r=db.execute('SELECT * FROM client_policy WHERE client=?',(actor['id'],)).fetchone()
         return dict(r) if r else {'can_write':True,'categories':encode(sorted(PROFILE_KEYS))}
+
+    def mark_config_written(self, client, target, backup_id=None):
+        """Anchor this connection's verification round at the config write.
+
+        A read before this moment belongs to an earlier round and must not be
+        mistaken for a successful test of what the page just wrote. Only the
+        config path and the backup id are kept - never the credential.
+        """
+        with self.db() as db:
+            if not db.execute('SELECT 1 FROM clients WHERE id=?', (client,)).fetchone():
+                return {'status': 'unknown_client'}
+            db.execute('INSERT INTO verify_state(client,baseline_at,target,backup_id) VALUES(?,?,?,?) '
+                       'ON CONFLICT(client) DO UPDATE SET baseline_at=excluded.baseline_at,'
+                       'target=excluded.target,backup_id=excluded.backup_id',
+                       (client, now(), str(target), backup_id))
+        return {'status': 'config_written'}
+
+    def mark_config_restored(self, backup_id):
+        """After a rollback the written config is gone, so stop claiming it is.
+
+        The round marker is kept (never deleted); only the "written" part is
+        dropped, so the page falls back to "还未读" instead of pretending a
+        config that was just rolled back is still in place.
+        """
+        with self.db() as db:
+            db.execute('UPDATE verify_state SET target=NULL WHERE backup_id=?', (str(backup_id),))
+        return {'status': 'config_restored'}
 
     def principal(self, token):
         with self.db() as db:
@@ -448,6 +481,13 @@ class Store(LegacyStore):
             for row in rows:
                 state=db.execute('SELECT last_checked_at,last_status,last_attempt_at FROM review_state WHERE client=?',(row['id'],)).fetchone()
                 row['review']=dict(state) if state else None
+                # The verification round record: when this connection's current
+                # config was written, and where. It holds no credential - the
+                # key file path is never stored, only the target config and the
+                # backup id of the write.
+                verify=db.execute('SELECT baseline_at,target,backup_id FROM verify_state WHERE client=?',
+                                  (row['id'],)).fetchone()
+                row['verify']=dict(verify) if verify else None
         return rows
 
     def pending(self):

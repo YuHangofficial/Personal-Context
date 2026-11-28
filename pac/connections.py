@@ -1,7 +1,14 @@
-"""Local project configs: explicit preview, backup and guarded restore."""
+"""Local project configs: explicit preview, backup and guarded restore.
+
+The verification helpers at the bottom answer one question the owner keeps
+asking after connecting an AI: did *this* test actually reach the AI, or am I
+only looking at an old read? They never look at a credential and never judge
+the quality of what the AI answered.
+"""
 import hashlib
 import json
 import os
+from datetime import datetime
 from pathlib import Path
 import sys
 import uuid
@@ -107,7 +114,9 @@ def apply(root, preview):
               'after_sha256': hashlib.sha256(preview['content'].encode()).hexdigest()}
     atomic_write(folder / (identifier + '.json'), json.dumps(record, ensure_ascii=False))
     atomic_write(target, preview['content'])
-    return {'backup_id': identifier, 'status': 'configured_not_verified', 'target': str(target)}
+    # `config_written` says only what this function knows for certain: the file
+    # is now on disk. A read is a separate fact, recorded by the AI's own call.
+    return {'backup_id': identifier, 'status': 'config_written', 'target': str(target)}
 
 
 def restore(root, identifier):
@@ -123,3 +132,134 @@ def restore(root, identifier):
     else:
         target.unlink()
     return {'status': 'restored'}
+
+
+#: The three states the owner has to be able to tell apart. The page shows these
+#: exact words, so the tests can assert the same copy the user reads.
+VERIFY_LABELS = {
+    'read_this_round': '本轮收到读取',
+    'config_written': '配置已写入',
+    'not_read': '还未读',
+}
+
+#: Told to every connection that has not read this round. Both are things the
+#: owner can check themselves; neither is inferred from the AI's answer.
+RESTART_HINT = ('先把客户端完全退出再重新打开：新写入的连接通常要重启后才会加载，'
+                '只开一个新对话往往不够。')
+SAME_NAME_HINT = ('如果项目文件夹里也有一份同名 personal-context 配置（Codex 看 .codex/config.toml，'
+                  'Claude Code 看 .mcp.json），客户端可能优先读项目里的那一份。')
+RECHECK_HINT = '确认之后再点一次“看看是否读到了”。'
+
+#: Where a client looks for a project-level config, relative to the project root.
+PROJECT_CONFIG = {'codex': Path('.codex') / 'config.toml',
+                  'claude-code': Path('.mcp.json')}
+
+
+def _moment(value):
+    try:
+        return datetime.fromisoformat(value) if value else None
+    except (TypeError, ValueError):
+        return None
+
+
+def read_since(round_start, last_read_at):
+    """True when a read happened at or after this round's recorded start.
+
+    A read with no recorded start still counts: the connection could not have
+    been used before it existed, so calling it "not read" would be wrong.
+    """
+    if not last_read_at:
+        return False
+    if not round_start:
+        return True
+    started, read = _moment(round_start), _moment(last_read_at)
+    if started and read:
+        return read >= started
+    return last_read_at >= round_start
+
+
+def _defines_personal_context(path, client):
+    """Whether this config file already has a `personal-context` entry.
+
+    Only the key is inspected. The rest of the file may name a credential, and
+    that part never leaves this function.
+    """
+    text = Path(path).read_text(encoding='utf-8')
+    if client == 'codex':
+        import tomlkit
+        section = tomlkit.parse(text).get('mcp_servers')
+    else:
+        section = json.loads(text).get('mcpServers')
+    return hasattr(section, '__contains__') and 'personal-context' in section
+
+
+def same_name_configs(client, project_paths):
+    """Project-level config files that also define a personal-context entry.
+
+    A project file can shadow the user-level one the page just wrote, which is
+    the second most common reason a fresh connection looks dead. Only paths are
+    returned.
+    """
+    relative = PROJECT_CONFIG.get(client)
+    found = []
+    if not relative:
+        return found
+    for folder in project_paths:
+        path = Path(folder) / relative
+        try:
+            if path.is_file() and _defines_personal_context(path, client):
+                found.append(str(path))
+        except Exception:  # An unreadable or malformed project file proves nothing.
+            continue
+    return found
+
+
+def verification(client, duplicates=()):
+    """Where one connection stands, in the three states the page names.
+
+    `client` is a row from `Store.clients()`; `verify` is the round record this
+    build writes when the config is applied. Nothing here reads or returns a
+    credential, and nothing here judges how good the AI's answer was.
+    """
+    record = client.get('verify') or {}
+    baseline = record.get('baseline_at')
+    round_start = baseline or client.get('created_at')
+    last_read = client.get('last_read_at')
+    # `config_written` means this round actually wrote a file. A connection that
+    # only has the start marker (the config write failed or never ran) is not
+    # in that state and must not be shown as if a test were pending.
+    written = bool(record.get('target'))
+    if read_since(round_start, last_read):
+        state = 'read_this_round'
+    elif written:
+        state = 'config_written'
+    else:
+        state = 'not_read'
+    target = record.get('target')
+    target_key = os.path.normcase(os.path.abspath(target)) if target else None
+    duplicate_paths = [p for p in duplicates
+                       if os.path.normcase(os.path.abspath(p)) != target_key]
+    if state == 'read_this_round':
+        detail = '本轮已经收到这个连接的读取记录。'
+        stuck_at = '没有卡住：这一步已经完成。'
+        hints = ['这只证明它读到了配置；读到哪些内容，仍由连接时勾选的类别决定。'
+                 '回答里是否真的用上了这些信息，要由你自己判断，这里不替你下结论。']
+    elif state == 'config_written':
+        detail = '本轮已经写入了配置，但还没有收到读取。'
+        stuck_at = '卡在“等客户端实际读取”这一步。'
+        hints = [RESTART_HINT, SAME_NAME_HINT, RECHECK_HINT]
+    else:
+        detail = ('这次连接建立后，配置还没有确认写入，也还没有收到读取。'
+                  if baseline else '这个连接还没有读取记录，也没有找到本轮验证的起点。')
+        stuck_at = '卡在“配置是否已经写入”这一步。'
+        hints = ['请重新走一次“添加一个 AI”，确认后再按下面的提示操作。',
+                 RESTART_HINT, SAME_NAME_HINT, RECHECK_HINT]
+    if duplicate_paths:
+        hints.insert(0, '这些项目里也有同名个人上下文配置，客户端可能优先读它们：'
+                        + '、'.join(duplicate_paths) + '。')
+    return {'state': state, 'label': VERIFY_LABELS[state], 'detail': detail,
+            'stuck_at': stuck_at, 'hints': hints,
+            'baseline_at': baseline, 'last_read_at': last_read,
+            'read_this_round': state == 'read_this_round',
+            'config_written': written, 'target': target,
+            'same_name_configs': duplicate_paths}

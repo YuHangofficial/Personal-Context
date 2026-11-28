@@ -1698,6 +1698,38 @@ function buildCategoryCheckboxes() {
   note.style.gridColumn = '1 / -1';
 }
 
+function verificationTone(stateName) {
+  return { read_this_round: 'ok', config_written: 'warn', not_read: 'info' }[stateName] || 'info';
+}
+
+function fillVerification(box, verification) {
+  clear(box);
+  if (!verification) {
+    box.className = 'callout info';
+    el('p', '还没有本轮验证信息。请先完成一次连接确认。', box);
+    return;
+  }
+  // Labels and hints come from the server so the page and the tests share one
+  // source of truth. Nothing here reads a credential or judges answer quality.
+  box.className = 'callout ' + verificationTone(verification.state);
+  const head = el('p', undefined, box);
+  el('strong', verification.label, head);
+  el('p', verification.detail, box);
+  el('p', verification.stuck_at, box).className = 'hint';
+  if (verification.hints && verification.hints.length) {
+    const list = el('ul', undefined, box);
+    for (const hint of verification.hints) el('li', hint, list);
+  }
+}
+
+function showVerification(client) {
+  const box = $('verify-status');
+  box.hidden = false;
+  fillVerification(box, client?.verification);
+  $('verify-step').hidden = false;
+  $('verify-step').scrollIntoView({ behavior: 'smooth', block: 'center' });
+}
+
 function renderClients() {
   const out = clear($('client-list'));
   const active = (state.clients || []).filter(c => !c.revoked && c.project === null);
@@ -1707,9 +1739,8 @@ function renderClients() {
   for (const client of active) {
     const card = el('article', undefined, out);
     el('strong', clientName[client.name] || client.name, card);
-    el('p', client.last_read_at
-      ? `上次读取：${relative(client.last_read_at)}`
-      : '还没有看到它读取过。连接好后，请到 AI 里试一次。', card).className = 'hint';
+    const verifyBox = el('div', undefined, card);
+    fillVerification(verifyBox, client.verification);
     const detail = el('details', undefined, card);
     el('summary', '它最近做了什么', detail);
     const dl = el('dl', undefined, detail); dl.className = 'kv';
@@ -1724,8 +1755,7 @@ function renderClients() {
     const verify = el('button', '试试它是否认识我', actions);
     verify.onclick = () => {
       selectedClient = client.id;
-      $('verify-step').hidden = false;
-      $('verify-step').scrollIntoView({ behavior: 'smooth', block: 'center' });
+      showVerification(client);
     };
     const stop = el('button', '不再让它读取', actions);
     stop.className = 'danger';
@@ -1779,9 +1809,10 @@ $('connect-apply').onclick = () => run(async () => {
   if (!preview) throw new Error('请先点“下一步：看看会改什么”。');
   const result = await act('connect-apply', { preview_id: preview.preview_id });
   $('config-backup').value = result.backup_id;
-  $('verify-step').hidden = false;
   $('connect-apply').disabled = true;
   await refresh();
+  const client = state.clients.find(c => c.id === selectedClient);
+  showVerification(client || { verification: result.verification });
   tell('已连接。重新打开这个 AI，把下面那段话发给它试试。', 'ok');
 });
 
@@ -1792,12 +1823,15 @@ $('copy').onclick = () => run(async () => {
 $('check').onclick = () => run(async () => {
   await refresh();
   const client = state.clients.find(c => c.id === selectedClient);
-  $('read-result').textContent = client?.last_read_at
-    ? '它已经读过了。请看看回答里是否真的用上了你的背景和偏好。'
-    : '还没有看到它读取。请重新打开 AI，发出上面那段话，再回来检查。';
+  // Prefer the round-scoped verification over a bare last_read_at: an old read
+  // must not look like a successful test of the config just written.
+  showVerification(client);
 });
 $('config-restore').onclick = () => run(async () => {
   await act('restore-config', { backup_id: $('config-backup').value });
+  await refresh();
+  const client = state.clients.find(c => c.id === selectedClient);
+  if (!$('verify-step').hidden) showVerification(client);
   tell('已找回原来的设置。', 'ok');
 });
 

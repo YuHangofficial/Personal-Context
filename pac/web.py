@@ -35,6 +35,20 @@ def create_app(root, login_secret, port=8798, test_mode=False, launch_ticket=Non
     origin = f'http://127.0.0.1:{port}'
     ticket_expires = time.monotonic() + 120
 
+    def project_folders():
+        """Every registered project folder, used to spot a shadowing config."""
+        return [locator['path'] for project in store.projects()
+                for locator in project['locators']]
+
+    def verification_for(client, folders):
+        """The three-state answer for one connection, incl. same-name configs.
+
+        `verification` never reads a credential and never judges the AI's
+        answer; it only says whether a read arrived after this round started.
+        """
+        return connections.verification(
+            client, connections.same_name_configs(client['name'], folders))
+
     @app.middleware('http')
     async def guard(request: Request, call_next):
         if request.headers.get('host') != f'127.0.0.1:{port}':
@@ -156,7 +170,14 @@ def create_app(root, login_secret, port=8798, test_mode=False, launch_ticket=Non
     def state(request: Request):
         auth(request)
         from . import buildinfo
-        data = {'projects': store.projects(), 'clients': store.clients(), 'pending': store.pending(),
+        clients = store.clients()
+        folders = project_folders()
+        for client in clients:
+            # A connection the owner is about to re-check: is it "本轮收到读取",
+            # "配置已写入" or "还未读"? The label and hints are computed here so
+            # the page and the tests read the same words.
+            client['verification'] = verification_for(client, folders)
+        data = {'projects': store.projects(), 'clients': clients, 'pending': store.pending(),
                 'test_mode': test_mode, 'rules': store.rules(),
                 'sources': store.bus.admin_status(),
                 'build': buildinfo.build_info(
@@ -395,13 +416,27 @@ def create_app(root, login_secret, port=8798, test_mode=False, launch_ticket=Non
             credential = Path(root) / 'credentials' / (connection['id'] + '.key')
             try:
                 connections.atomic_write(credential, token)
-                return connections.apply(root, preview)
+                result = connections.apply(root, preview)
             except Exception:
                 store.revoke(connection['id'])
                 credential.unlink(missing_ok=True)
                 raise
+            # The file is on disk - only now record this round's start, so a
+            # read from an earlier connection can never be mistaken for a
+            # successful test of what was just written. Recording it is a
+            # separate step: if it fails the config is still written, so the
+            # connection must not be revoked and the caller must see the error.
+            store.mark_config_written(connection['id'], result['target'], result['backup_id'])
+            folders = project_folders()
+            row = next((c for c in store.clients() if c['id'] == connection['id']), None)
+            if row is not None:
+                result['verification'] = verification_for(row, folders)
+            return result
         elif action == 'restore-config':
-            return connections.restore(root, data['backup_id'])
+            result = connections.restore(root, data['backup_id'])
+            # The config the round was verifying has just been rolled back.
+            store.mark_config_restored(data['backup_id'])
+            return result
         elif action == 'feedback':
             store.feedback(**data)
         else:

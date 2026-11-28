@@ -19,6 +19,7 @@ def test_merge_backup_restore(tmp_path, client):
     assert p['replaces_personal_context'] is False
     assert 'other' in p['content']
     result = apply(root, p)
+    assert result['status'] == 'config_written'
     assert plan(root, client, project, 'fake-id')['replaces_personal_context']
     restore(root, result['backup_id'])
     assert target.read_text(encoding='utf-8') == before
