@@ -4,6 +4,7 @@ import json
 import secrets
 import sqlite3
 from datetime import datetime, timezone, timedelta
+from .connections import file_identity
 from .store import Store as LegacyStore, Denied, PROFILE_KEYS, encode, now, uid
 from .bus.store import Store as BusStore
 
@@ -22,18 +23,19 @@ class Store(LegacyStore):
         self.bus = BusStore(self.root/'bus')
         with self.db() as db:
             db.executescript('''
+                BEGIN IMMEDIATE;
                 CREATE TABLE IF NOT EXISTS profile_meta(id TEXT,version INTEGER,metadata TEXT NOT NULL,PRIMARY KEY(id,version));
                 CREATE TABLE IF NOT EXISTS recording_rules(id INTEGER PRIMARY KEY,category TEXT,keyword TEXT);
                 CREATE TABLE IF NOT EXISTS review_state(client TEXT PRIMARY KEY,last_checked_at TEXT,last_status TEXT,last_attempt_at TEXT);
-                CREATE TABLE IF NOT EXISTS verify_state(client TEXT PRIMARY KEY,baseline_at TEXT NOT NULL,target TEXT,backup_id TEXT,restored_at TEXT);
+                CREATE TABLE IF NOT EXISTS verify_state(client TEXT PRIMARY KEY,baseline_at TEXT NOT NULL,target TEXT,backup_id TEXT,restored_at TEXT,staged_identity TEXT,read_in_round INTEGER);
                 CREATE TABLE IF NOT EXISTS client_policy(client TEXT PRIMARY KEY,can_write INTEGER NOT NULL,categories TEXT NOT NULL);
             ''')
-            # Builds that shipped before rollbacks closed a round created this
-            # table without `restored_at`, and `CREATE TABLE IF NOT EXISTS`
-            # cannot add a column. Guarded, so a database written by an older
-            # build keeps opening without losing its rows.
-            if 'restored_at' not in {column[1] for column in db.execute('PRAGMA table_info(verify_state)')}:
-                db.execute('ALTER TABLE verify_state ADD COLUMN restored_at TEXT')
+            # Older rows keep timestamp-based verification until a new write.
+            columns = {column['name'] for column in db.execute('PRAGMA table_info(verify_state)')}
+            for name, kind in (('restored_at', 'TEXT'), ('staged_identity', 'TEXT'),
+                               ('read_in_round', 'INTEGER')):
+                if name not in columns:
+                    db.execute(f'ALTER TABLE verify_state ADD COLUMN {name} {kind}')
 
     def connect_user(self, name, can_write=True, categories=None, identifier=None, token=None, project=None):
         """Create a profile connection and its policy in one transaction.
@@ -73,58 +75,60 @@ class Store(LegacyStore):
         r=db.execute('SELECT * FROM client_policy WHERE client=?',(actor['id'],)).fetchone()
         return dict(r) if r else {'can_write':True,'categories':encode(sorted(PROFILE_KEYS))}
 
+    def stage_config_write(self, client, target, backup_id, identity):
+        """Bind the backup to this connection and record the staged file before publishing it."""
+        with self.db() as db:
+            db.execute('INSERT INTO verify_state(client,baseline_at,target,backup_id,staged_identity,read_in_round) '
+                       'VALUES(?,?,?,?,?,0) ON CONFLICT(client) DO UPDATE SET '
+                       'baseline_at=excluded.baseline_at,target=excluded.target,backup_id=excluded.backup_id,'
+                       'restored_at=NULL,staged_identity=excluded.staged_identity,read_in_round=0',
+                       (client, now(), target, backup_id, identity))
+
+    @staticmethod
+    def _written_target(round_state):
+        if not round_state or round_state['restored_at'] or not round_state['target']:
+            return None
+        target = round_state['target']
+        staged = round_state['staged_identity']
+        # Before finalization, the target path must point to the staged object.
+        # One stat can distinguish both sides of the atomic replacement.
+        if staged is None or file_identity(target) == staged:
+            return target
+        return None
+
     def mark_config_written(self, client, target, backup_id=None, baseline_at=None):
-        """Anchor this connection's verification round at the config write.
-
-        A read before this moment belongs to an earlier round and must not be
-        mistaken for a successful test of what the page just wrote. Only the
-        config path and the backup id are kept - never the credential.
-
-        `baseline_at` is the instant the file on disk changed, which the caller
-        stamps immediately before the swap inside the write itself. Saving this
-        row happens later, and a client can read the new config within
-        milliseconds of the swap, even before the writer returns: dating the
-        round from this save would drop exactly those reads from the round they
-        belong to. `Store.profile()` stamps a read when it finishes, so a read
-        that completed after the swap is dated after this baseline, and one
-        that completed while the old file was still in place is dated before it.
-        """
+        """Finalize a published file, preserving reads already seen for its backup."""
         with self.db() as db:
             if not db.execute('SELECT 1 FROM clients WHERE id=?', (client,)).fetchone():
                 return {'status': 'unknown_client'}
-            db.execute('INSERT INTO verify_state(client,baseline_at,target,backup_id,restored_at) '
-                       'VALUES(?,?,?,?,NULL) ON CONFLICT(client) DO UPDATE SET '
-                       'baseline_at=excluded.baseline_at,target=excluded.target,'
-                       'backup_id=excluded.backup_id,restored_at=NULL',
+            db.execute('INSERT INTO verify_state(client,baseline_at,target,backup_id) '
+                       'VALUES(?,?,?,?) ON CONFLICT(client) DO UPDATE SET '
+                       'baseline_at=excluded.baseline_at,target=excluded.target,backup_id=excluded.backup_id,'
+                       'restored_at=NULL,staged_identity=NULL,read_in_round=CASE '
+                       'WHEN verify_state.backup_id=excluded.backup_id THEN verify_state.read_in_round END '
+                       'WHERE verify_state.backup_id IS NOT excluded.backup_id OR verify_state.restored_at IS NULL',
                        (client, baseline_at or now(), str(target), backup_id))
         return {'status': 'config_written'}
 
-    def mark_config_restored(self, backup_id, client=None):
-        """Close this round after a rollback: the write it checked is gone.
-
-        Dropping only the "written" part would leave the round's start in place,
-        so a read that arrived before the rollback kept being counted as a
-        successful test of a config that no longer exists. The round is marked
-        closed instead; it reopens only when another config is written.
-
-        `client` is used when the write succeeded but the round was never stored
-        under this backup id (recording failed after the file swap). The file
-        can still be restored from the backup; closing by connection keeps the
-        page from treating an earlier read as proof of a config that is gone.
-        """
+    def mark_config_restored(self, backup_id, *, config_client_id=None):
+        """Close the round bound to the restored backup, if still current."""
         with self.db() as db:
             stored = db.execute('SELECT client FROM verify_state WHERE backup_id=?',
                                 (str(backup_id),)).fetchone()
             if stored:
-                db.execute('UPDATE verify_state SET target=NULL,restored_at=? WHERE backup_id=?',
-                           (now(), str(backup_id)))
+                db.execute('UPDATE verify_state SET target=NULL,staged_identity=NULL,restored_at=? '
+                           'WHERE backup_id=?', (now(), str(backup_id)))
                 return {'status': 'config_restored', 'client': stored['client']}
-            if client and db.execute('SELECT 1 FROM clients WHERE id=?', (client,)).fetchone():
-                db.execute('INSERT INTO verify_state(client,baseline_at,target,backup_id,restored_at) '
-                           'VALUES(?,?,NULL,?,?) ON CONFLICT(client) DO UPDATE SET '
-                           'target=NULL,backup_id=excluded.backup_id,restored_at=excluded.restored_at',
-                           (client, now(), str(backup_id), now()))
-                return {'status': 'config_restored', 'client': client}
+            if config_client_id and db.execute('SELECT 1 FROM clients WHERE id=?', (config_client_id,)).fetchone():
+                # Recover older unlinked writes without overwriting any newer round.
+                closed_at = now()
+                changed = db.execute('INSERT INTO verify_state(client,baseline_at,backup_id,restored_at) '
+                                     'VALUES(?,?,?,?) ON CONFLICT(client) DO UPDATE SET '
+                                     'backup_id=excluded.backup_id,restored_at=excluded.restored_at '
+                                     'WHERE verify_state.backup_id IS NULL AND verify_state.target IS NULL',
+                                     (config_client_id, closed_at, str(backup_id), closed_at))
+                if changed.rowcount:
+                    return {'status': 'config_restored', 'client': config_client_id}
         return {'status': 'config_restored', 'client': None}
 
     def principal(self, token):
@@ -356,7 +360,11 @@ class Store(LegacyStore):
         with self.db() as db:
             actor=self._actor(db,token);self._allow(actor,'profile')
             result=self._profile_view(db,actor,max_chars,history)
-            db.execute('UPDATE clients SET last_read_at=? WHERE id=?',(now(),actor['id']))
+            round_state = db.execute('SELECT target,staged_identity,restored_at,read_in_round '
+                                     'FROM verify_state WHERE client=?', (actor['id'],)).fetchone()
+            if round_state and round_state['read_in_round'] == 0 and self._written_target(round_state):
+                db.execute('UPDATE verify_state SET read_in_round=1 WHERE client=?', (actor['id'],))
+            db.execute('UPDATE clients SET last_read_at=? WHERE id=?', (now(), actor['id']))
             return result
 
     def preview(self, client_id, max_chars=48000):
@@ -514,14 +522,12 @@ class Store(LegacyStore):
             for row in rows:
                 state=db.execute('SELECT last_checked_at,last_status,last_attempt_at FROM review_state WHERE client=?',(row['id'],)).fetchone()
                 row['review']=dict(state) if state else None
-                # The verification round record: when this connection's current
-                # config was written, and where. It holds no credential - the
-                # key file path is never stored, only the target config and the
-                # backup id of the write. `restored_at` marks a round that was
-                # rolled back and is therefore closed.
-                verify=db.execute('SELECT baseline_at,target,backup_id,restored_at FROM verify_state WHERE client=?',
-                                  (row['id'],)).fetchone()
-                row['verify']=dict(verify) if verify else None
+                verify = db.execute('SELECT baseline_at,target,backup_id,restored_at,staged_identity,read_in_round '
+                                    'FROM verify_state WHERE client=?', (row['id'],)).fetchone()
+                row['verify'] = dict(verify) if verify else None
+                if verify:
+                    row['verify']['target'] = self._written_target(verify)
+                    del row['verify']['staged_identity']
         return rows
 
     def pending(self):

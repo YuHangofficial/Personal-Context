@@ -198,7 +198,10 @@ function page(id) {
   if (id === 'collect') renderCollect();
   if (id === 'access') renderAccess();
   if (id === 'library') renderLibrary();
-  if (id === 'connect') renderImportHistory();
+  if (id === 'connect') {
+    renderClients();
+    renderImportHistory();
+  }
   if (id === 'settings') renderSettings();
   if (focusId === 'decision-view') openDecisionView();
   else if (focusId) {
@@ -1892,23 +1895,11 @@ $('check').onclick = () => run(async () => {
   showVerification(client);
 });
 $('config-restore').onclick = () => run(async () => {
-  // The backup names the connection whose config it restores, so that - not the
-  // card clicked last - is the one whose verification box may be refreshed.
-  // Pin the connection hint before any await and send it with the restore: when
-  // the write was never recorded under this backup id, the server still needs
-  // to know which open round to close. A card click during the request must not
-  // retarget that hint, and a missing server client_id must not fall back to
-  // whichever card was clicked last (that would paint "本轮已结束" on the wrong
-  // connection).
-  const fallbackId = selectedClient;
-  const restored = await act('restore-config', {
-    backup_id: $('config-backup').value,
-    client_id: fallbackId,
-  });
+  const restored = await act('restore-config', { backup_id: $('config-backup').value });
   await refresh();
   const clientId = restored.client_id;
   if (clientId) selectedClient = clientId;
-  if (clientId && !$('verify-step').hidden) {
+  if (clientId && restored.verification) {
     const client = state.clients.find(c => c.id === clientId);
     showVerification(client || { verification: restored.verification });
   }

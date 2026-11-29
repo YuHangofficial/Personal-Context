@@ -23,22 +23,23 @@ def user_target(client, home=None):
     raise ValueError('未知客户端')
 
 
+def _client_id_in_config(root, client, raw):
+    if client == 'codex':
+        import tomlkit
+        server = tomlkit.parse(raw).get('mcp_servers', {}).get('personal-context', {})
+    else:
+        server = json.loads(raw).get('mcpServers', {}).get('personal-context', {})
+    args = list(server.get('args', []))
+    key = Path(str(args[args.index('--key-file') + 1])).resolve()
+    directory = (Path(root).resolve() / 'credentials').resolve()
+    return key.stem if key.parent == directory and key.suffix == '.key' else None
+
+
 def configured_client_id(root, client, home=None):
     """Read only the configured key-file path; never load the key itself."""
-    target = user_target(client, home)
-    if not target.is_file():
-        return None
     try:
-        raw = target.read_text(encoding='utf-8')
-        if client == 'codex':
-            import tomlkit
-            server = tomlkit.parse(raw).get('mcp_servers', {}).get('personal-context', {})
-        else:
-            server = json.loads(raw).get('mcpServers', {}).get('personal-context', {})
-        args = list(server.get('args', []))
-        key = Path(str(args[args.index('--key-file') + 1])).resolve()
-        directory = (Path(root).resolve() / 'credentials').resolve()
-        return key.stem if key.parent == directory and key.suffix == '.key' else None
+        raw = user_target(client, home).read_text(encoding='utf-8')
+        return _client_id_in_config(root, client, raw)
     except Exception:  # Malformed or unrelated client config cannot block local startup.
         return None
 
@@ -91,28 +92,30 @@ def plan(root, client, project_path, client_id, user_level=False, home=None):
             'warning': '用户级连接；项目内已有同名连接可能优先，请核对客户端实际读取结果。' if user_level else '旧项目级配置；请改用用户级连接。'}
 
 
-def atomic_write(path, text, *, before_replace=None):
-    """Write `text` beside `path`, then swap it in with a single `os.replace`.
+def file_identity(path):
+    """Return the file object's identity without opening the config."""
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return None
+    return f'{info.st_dev}:{info.st_ino}' if info.st_ino else None
 
-    `before_replace` runs once the new bytes are staged and immediately before
-    the swap. Staging takes time, and only the swap makes the new content
-    readable, so a caller that needs to date the change must stamp it here
-    rather than before staging; otherwise a client that reads the new file the
-    instant it appears can end up with a read stamped earlier than the change.
-    """
+
+def atomic_write(path, text, *, on_staged=None):
+    """Stage `text` beside `path`, then publish it with a single `os.replace`."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + '.' + uuid.uuid4().hex + '.tmp')
     try:
         tmp.write_text(text, encoding='utf-8')
-        if before_replace is not None:
-            before_replace()
+        if on_staged is not None:
+            on_staged(tmp)
         os.replace(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)
 
 
-def apply(root, preview):
+def apply(root, preview, *, stage_round=None):
     target = Path(preview['target'])
     old = target.read_text(encoding='utf-8') if target.exists() else ''
     if hashlib.sha256(old.encode()).hexdigest() != preview['before_sha256']:
@@ -123,28 +126,17 @@ def apply(root, preview):
     record = {'target': str(target), 'existed': target.exists(), 'before': old,
               'after_sha256': hashlib.sha256(preview['content'].encode()).hexdigest()}
     atomic_write(folder / (identifier + '.json'), json.dumps(record, ensure_ascii=False))
-    # Date the round from the moment the old file stops being the file on disk,
-    # and take that moment *inside* the write, immediately before the swap.
-    # Two later moments are wrong. `written_at` after this function returns is
-    # too late: a client can read the new config first, and that read belongs to
-    # this round. A stamp taken before the temporary copy is staged is too
-    # early in the other direction: it would date the round from before the
-    # change, so a read that finished while the old config was still in place
-    # (its timestamp is taken when the read completes) could be counted as
-    # proof of a file it never saw. Stamping right before `os.replace` leaves
-    # exactly two cases: a read that finished after the swap counts, one that
-    # finished before it does not.
-    stamped = {}
 
-    def stamp_written_at():
-        stamped['at'] = datetime.now(timezone.utc).isoformat()
+    def record_staged_file(staged):
+        identity = file_identity(staged)
+        if identity is None:
+            raise ValueError('?????????????????????')
+        stage_round(str(target), identifier, identity)
 
-    atomic_write(target, preview['content'], before_replace=stamp_written_at)
-    written_at = stamped['at']
-    # `config_written` says only what this function knows for certain: the file
-    # is now on disk. A read is a separate fact, recorded by the AI's own call.
+    atomic_write(target, preview['content'],
+                 on_staged=record_staged_file if stage_round is not None else None)
     return {'backup_id': identifier, 'status': 'config_written', 'target': str(target),
-            'written_at': written_at}
+            'written_at': datetime.now(timezone.utc).isoformat()}
 
 
 def restore(root, identifier):
@@ -155,11 +147,18 @@ def restore(root, identifier):
     current = target.read_text(encoding='utf-8') if target.exists() else ''
     if hashlib.sha256(current.encode()).hexdigest() != record['after_sha256']:
         raise ValueError('配置后来已修改，不能自动覆盖；请手动比较备份')
+    # The hash tied these bytes to the backup. Older writes whose round record
+    # failed have no database link; recover the owner from these verified bytes.
+    client = 'codex' if target.suffix == '.toml' else 'claude-code'
+    try:
+        config_client = _client_id_in_config(root, client, current)
+    except Exception:
+        config_client = None
     if record['existed']:
         atomic_write(target, record['before'])
     else:
         target.unlink()
-    return {'status': 'restored'}
+    return {'status': 'restored', 'config_client_id': config_client}
 
 
 #: The three states the owner has to be able to tell apart. The page shows these
@@ -248,7 +247,7 @@ def same_name_configs(client, project_paths):
 
 
 def verification(client, duplicates=()):
-    """Where one connection stands, in the three states the page names.
+    """Where one connection stands in the current verification round.
 
     `client` is a row from `Store.clients()`; `verify` is the round record this
     build writes when the config is applied. Nothing here reads or returns a
@@ -259,6 +258,9 @@ def verification(client, duplicates=()):
     restored = record.get('restored_at')
     round_start = baseline or client.get('created_at')
     last_read = client.get('last_read_at')
+    read_in_round = record.get('read_in_round')
+    if read_in_round is None:
+        read_in_round = read_since(round_start, last_read)
     # `config_written` means this round actually wrote a file, and that the file
     # is still in place. A connection that only has the start marker (the config
     # write failed or never ran) is not in that state and must not be shown as
@@ -268,7 +270,7 @@ def verification(client, duplicates=()):
         # The write this round was checking was rolled back, so no read from
         # that round proves anything about a config that is no longer there.
         state = 'round_closed'
-    elif read_since(round_start, last_read):
+    elif read_in_round:
         state = 'read_this_round'
     elif written:
         state = 'config_written'

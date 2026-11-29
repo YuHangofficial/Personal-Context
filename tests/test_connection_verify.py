@@ -1,4 +1,4 @@
-"""First-connection verification: three plain states the owner can tell apart.
+"""First-connection verification states and their user-facing labels.
 
 These tests assert the same Chinese labels and hints the connection page shows.
 Nothing here inspects a credential or judges answer quality.
@@ -8,7 +8,6 @@ import shutil
 import sqlite3
 import subprocess
 import time
-from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -328,13 +327,9 @@ def test_the_restore_handler_pins_the_connection_it_rolled_back():
     handler = source.split("$('config-restore').onclick", 1)[1].split(
         '/* ── External sources', 1)[0]
     assert 'restored.client_id' in handler, 'the server names the rolled-back connection'
-    assert 'const fallbackId = selectedClient' in handler
-    assert handler.index('const fallbackId = selectedClient') < handler.index('await act('), \
-        'the connection hint must be pinned before the restore request starts'
-    assert 'client_id: fallbackId' in handler, \
-        'when the round was never recorded under the backup, the open connection closes it'
-    assert 'restored.client_id || fallbackId' not in handler, \
-        'a missing server client_id must not retarget the box via a card click'
+    request = handler.split('await act(', 1)[1].split('await refresh()', 1)[0]
+    assert 'backup_id:' in request
+    assert 'client_id:' not in request and 'selectedClient' not in request
     assert 'find(c => c.id === selectedClient)' not in handler, \
         'a card click must not decide which connection the restore answers for'
     assert '本轮验证已结束' in handler
@@ -429,6 +424,7 @@ const ctx = {
   $, clear, el, state: { clients: [a, b] }, refresh: async () => {}, run: f => f(), tell() {},
   act: async (action, data) => {
     if (action !== 'restore-config' || data.backup_id !== 'backup-A') throw Error('wrong restore');
+    if ('client_id' in data) throw Error('restore must use the backup alone');
     return { client_id: 'A', verification: a.verification };
   },
 };
@@ -494,9 +490,6 @@ def test_read_landing_right_after_the_write_counts_for_this_round(
     assert row['state'] == 'read_this_round'
     assert row['label'] == '本轮收到读取'
     assert row['read_this_round'] is True
-    # The round starts at the write itself, so the read cannot precede it.
-    assert (datetime.fromisoformat(row['baseline_at'])
-            <= datetime.fromisoformat(row['last_read_at']))
 
 
 def test_restore_closes_the_round_instead_of_keeping_the_old_success(
@@ -638,7 +631,11 @@ def test_an_old_database_keeps_its_rows_and_gains_the_rollback_marker(tmp_path):
     row = next(c for c in reopened.clients() if c['id'] == connected['id'])
     assert row['verify']['baseline_at'] == '2026-01-02T00:00:00+00:00'
     assert row['verify']['restored_at'] is None
+    assert row['verify']['read_in_round'] is None
     assert connections.verification(row)['state'] == 'config_written'
+    reopened.profile(connected['token'])
+    row = next(c for c in reopened.clients() if c['id'] == connected['id'])
+    assert connections.verification(row)['state'] == 'read_this_round'
 
 
 def test_the_main_step_asks_for_a_full_restart_not_a_new_conversation():
@@ -659,80 +656,53 @@ def test_the_main_step_asks_for_a_full_restart_not_a_new_conversation():
 # The two windows the second-pass review could still drive a wrong verdict through
 # --------------------------------------------------------------------------- #
 
-def test_a_read_landing_inside_the_write_still_counts_for_this_round(
-        round_client, round_root, monkeypatch):
-    """Bug: a read that landed between the real swap and `written_at` was lost.
-
-    The reproduction does not read after `apply()` returns: it hooks the write
-    itself, so the real `Store.profile()` read happens after the actual
-    `os.replace` while `apply` is still running - earlier than `apply`'s return
-    value, earlier than `mark_config_written`, and (before the fix) earlier than
-    the round's start. The target file already existed at that moment; the read
-    belongs to this round whatever the clock says about a few microseconds.
-    """
+@pytest.mark.parametrize('record_failure', [False, True], ids=['recorded', 'record_failed'])
+@pytest.mark.parametrize('read_side', ['before', 'after'])
+def test_read_on_either_side_of_the_real_replace(
+        round_client, round_root, monkeypatch, read_side, record_failure):
     headers = login(round_client)
+    target = round_root / 'test-client-home' / '.claude.json'
+    target.parent.mkdir()
+    target.write_text('{"mcpServers": {}, "existing": true}\n', encoding='utf-8')
     preview = preview_connection(round_client, headers)
-    target = Path(preview['target'])
-    real_write = connections.atomic_write
+    assert Path(preview['target']) == target
+    real_replace = connections.os.replace
     observed = []
 
-    def write_then_read(path, text, **kwargs):
-        real_write(path, text, **kwargs)
-        if Path(path) == target and not observed:
-            assert target.is_file(), 'the inserted read must follow the real swap'
+    def replace(src, dst):
+        if Path(dst) != target:
+            return real_replace(src, dst)
+        new = Path(src).read_bytes()
+        previous = target.read_bytes()
+        assert previous != new
+        if read_side == 'before':
             read_as_client(round_root, preview['client_id'])
-            observed.append('read')
-
-    monkeypatch.setattr(connections, 'atomic_write', write_then_read)
-    applied = apply_preview(round_client, headers, preview['preview_id'])
-    assert observed == ['read'], 'the reproduction must insert a real read mid-write'
-
-    assert applied['verification']['state'] == 'read_this_round'
-    assert applied['verification']['label'] == '本轮收到读取'
-    row = verification_of(round_client, preview['client_id'])
-    assert row['state'] == 'read_this_round'
-    assert row['label'] == '本轮收到读取'
-    assert row['read_this_round'] is True
-    # The round starts at the swap, which cannot be later than a read that could
-    # only succeed once the swap had happened.
-    assert (datetime.fromisoformat(row['baseline_at'])
-            <= datetime.fromisoformat(row['last_read_at']))
-
-
-def test_a_read_that_finished_before_the_swap_is_not_this_round(
-        round_client, round_root, monkeypatch):
-    """The other side of the same window: an old-config read must not count.
-
-    Dating the round earlier - before the temporary copy is staged, or with a
-    fudge factor for clock skew - would make this stale read look like proof
-    that the new config was picked up, so the fix must not widen downwards.
-    """
-    headers = login(round_client)
-    preview = preview_connection(round_client, headers)
-    target = Path(preview['target'])
-    real_write = connections.atomic_write
-    observed = []
-
-    def read_then_write(path, text, **kwargs):
-        if Path(path) == target and not observed:
-            # The old file is still the file on disk; this read proves nothing
-            # about the config the round is writing.
+            observed.append(target.read_bytes())
+            assert observed[-1] == previous
+        real_replace(src, dst)
+        if read_side == 'after':
+            assert target.read_bytes() == new
             read_as_client(round_root, preview['client_id'])
-            observed.append('read')
-            time.sleep(0.002)  # keep the two clock reads clearly ordered
-        real_write(path, text, **kwargs)
+            observed.append(target.read_bytes())
+            assert observed[-1] == new
 
-    monkeypatch.setattr(connections, 'atomic_write', read_then_write)
+    def unavailable(*args, **kwargs):
+        raise sqlite3.OperationalError('synthetic lock')
+
+    if record_failure:
+        monkeypatch.setattr(Store, 'mark_config_written', unavailable)
+    monkeypatch.setattr(connections.os, 'replace', replace)
     applied = apply_preview(round_client, headers, preview['preview_id'])
-    assert observed == ['read'], 'the reproduction must insert a real read before the swap'
-
-    assert applied['verification']['state'] == 'config_written'
-    assert applied['verification']['label'] == '配置已写入'
+    assert applied.get('round_record_failed', False) == record_failure
+    assert len(observed) == 1
+    assert (observed[0] == target.read_bytes()) == (read_side == 'after')
+    expected = 'config_written' if read_side == 'before' else 'read_this_round'
     row = verification_of(round_client, preview['client_id'])
-    assert row['state'] == 'config_written'
-    assert row['read_this_round'] is False
-    assert (datetime.fromisoformat(row['last_read_at'])
-            < datetime.fromisoformat(row['baseline_at']))
+    for verification in (applied['verification'], row):
+        assert verification['state'] == expected
+        assert verification['label'] == connections.VERIFY_LABELS[expected]
+        assert verification['read_this_round'] == (read_side == 'after')
+        assert verification['last_read_at']
 
 
 CHECK_IN_FLIGHT_HARNESS = r"""
@@ -902,16 +872,6 @@ def test_the_preview_handler_never_targets_the_unconfirmed_connection():
         'function invalidatePreview()', 1)[0]
     assert 'preview.client_id' not in handler, \
         'a preview names no connection yet, so it cannot be the check target'
-
-
-def test_connect_apply_requires_the_write_stamp():
-    """A missing written_at must not fall back to dating the round from the DB save."""
-    source = (ROOT / 'pac' / 'web.py').read_text(encoding='utf-8')
-    apply = source.split("elif action == 'connect-apply':", 1)[1].split(
-        "elif action == 'restore-config':", 1)[0]
-    assert "baseline_at=result['written_at']" in apply
-    assert 'result.get(\'written_at\')' not in apply
-    assert 'result.get("written_at")' not in apply
 
 
 def test_render_clients_drops_a_target_that_is_no_longer_active():
@@ -1085,6 +1045,9 @@ def test_a_failed_round_record_still_returns_the_write(round_client, round_root,
     assert body['verification']['state'] == 'config_written'
     assert body['verification']['label'] == '配置已写入'
     assert body['verification']['target'] == body['target']
+    refreshed = verification_of(round_client, preview['client_id'])
+    assert refreshed['state'] == 'config_written'
+    assert refreshed['label'] == '配置已写入'
     assert Path(body['target']).is_file()
     assert (round_root / 'credentials' / (preview['client_id'] + '.key')).is_file()
     # Connection stays; re-preview is blocked until revoke, same as a normal write.
@@ -1095,17 +1058,60 @@ def test_a_failed_round_record_still_returns_the_write(round_client, round_root,
     assert blocked.status_code == 400
     assert '已连接' in blocked.json()['error']
 
-    # Restoring with the returned backup id plus the connection closes the round
-    # even though verify_state never stored that backup id.
+    read_as_client(round_root, preview['client_id'])
+    assert verification_of(round_client, preview['client_id'])['state'] == 'read_this_round'
+    # Staging linked the backup before the swap so its ID alone closes the round.
     monkeypatch.setattr(Store, 'mark_config_written', real_mark)
     restored = round_client.post('/api/action/restore-config', json={
-        'backup_id': body['backup_id'], 'client_id': preview['client_id'],
+        'backup_id': body['backup_id'],
     }, headers=headers)
     assert restored.status_code == 200
     assert restored.json()['client_id'] == preview['client_id']
     assert restored.json()['verification']['state'] == 'round_closed'
     assert restored.json()['verification']['label'] == '本轮已结束'
     assert not Path(body['target']).exists()
+
+
+@pytest.mark.parametrize('legacy_backup', [False, True])
+def test_failed_record_rollback_uses_the_backup_owner(
+        round_client, round_root, monkeypatch, legacy_backup):
+    headers = login(round_client)
+    b = preview_connection(round_client, headers, name='codex')
+    written_b = apply_preview(round_client, headers, b['preview_id'])
+    b_bytes = Path(written_b['target']).read_bytes()
+    read_as_client(round_root, b['client_id'])
+    assert verification_of(round_client, b['client_id'])['state'] == 'read_this_round'
+
+    target_a = round_root / 'test-client-home' / '.claude.json'
+    target_a.write_text('{"existing": true}\n', encoding='utf-8')
+    original_a = target_a.read_bytes()
+    a = preview_connection(round_client, headers)
+
+    def unavailable(*args, **kwargs):
+        raise sqlite3.OperationalError('synthetic lock')
+
+    real_apply = connections.apply
+
+    def apply_without_staging(root, preview, *, stage_round):
+        return real_apply(root, preview)
+
+    with monkeypatch.context() as patch:
+        if legacy_backup:
+            patch.setattr(connections, 'apply', apply_without_staging)
+        patch.setattr(Store, 'mark_config_written', unavailable)
+        written_a = apply_preview(round_client, headers, a['preview_id'])
+    assert written_a['round_record_failed'] is True
+    assert target_a.read_bytes() != original_a
+
+    restored = round_client.post('/api/action/restore-config', json={
+        'backup_id': written_a['backup_id'], 'client_id': b['client_id'],
+    }, headers=headers)
+    assert restored.status_code == 200, restored.text
+    assert target_a.read_bytes() == original_a
+    assert Path(written_b['target']).read_bytes() == b_bytes
+    assert restored.json()['client_id'] == a['client_id']
+    assert verification_of(round_client, a['client_id'])['state'] == 'round_closed'
+    assert verification_of(round_client, b['client_id'])['state'] == 'read_this_round'
 
 
 def test_the_apply_handler_keeps_write_ids_when_round_recording_fails():
