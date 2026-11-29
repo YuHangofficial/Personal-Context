@@ -4,6 +4,7 @@ import json
 import secrets
 import sqlite3
 from datetime import datetime, timezone, timedelta
+from .connections import file_identity
 from .store import Store as LegacyStore, Denied, PROFILE_KEYS, encode, now, uid
 from .bus.store import Store as BusStore
 
@@ -22,11 +23,19 @@ class Store(LegacyStore):
         self.bus = BusStore(self.root/'bus')
         with self.db() as db:
             db.executescript('''
+                BEGIN IMMEDIATE;
                 CREATE TABLE IF NOT EXISTS profile_meta(id TEXT,version INTEGER,metadata TEXT NOT NULL,PRIMARY KEY(id,version));
                 CREATE TABLE IF NOT EXISTS recording_rules(id INTEGER PRIMARY KEY,category TEXT,keyword TEXT);
                 CREATE TABLE IF NOT EXISTS review_state(client TEXT PRIMARY KEY,last_checked_at TEXT,last_status TEXT,last_attempt_at TEXT);
+                CREATE TABLE IF NOT EXISTS verify_state(client TEXT PRIMARY KEY,baseline_at TEXT NOT NULL,target TEXT,backup_id TEXT,restored_at TEXT,staged_identity TEXT,read_in_round INTEGER);
                 CREATE TABLE IF NOT EXISTS client_policy(client TEXT PRIMARY KEY,can_write INTEGER NOT NULL,categories TEXT NOT NULL);
             ''')
+            # Older rows keep timestamp-based verification until a new write.
+            columns = {column['name'] for column in db.execute('PRAGMA table_info(verify_state)')}
+            for name, kind in (('restored_at', 'TEXT'), ('staged_identity', 'TEXT'),
+                               ('read_in_round', 'INTEGER')):
+                if name not in columns:
+                    db.execute(f'ALTER TABLE verify_state ADD COLUMN {name} {kind}')
 
     def connect_user(self, name, can_write=True, categories=None, identifier=None, token=None, project=None):
         """Create a profile connection and its policy in one transaction.
@@ -50,6 +59,11 @@ class Store(LegacyStore):
             db.execute('INSERT INTO clients(id,name,project,profile,digest,revoked,created_at) VALUES(?,?,?,?,?,0,?)',
                        (identifier, name, project, 1, hashlib.sha256(token.encode()).hexdigest(), now()))
             db.execute('INSERT INTO client_policy VALUES(?,?,?)',(identifier, int(can_write), encode(categories)))
+            # The verification round starts with the connection itself: from
+            # here on, any read timestamp belongs to this test, not to an
+            # earlier connection that has since been closed.
+            db.execute('INSERT OR REPLACE INTO verify_state(client,baseline_at) VALUES(?,?)',
+                       (identifier, now()))
             self._stat(db, 'client_connected', {})
             self._config_audit(db, 'client:connect', identifier,
                                encode({'name': name, 'profile': True, 'project': project}))
@@ -60,6 +74,62 @@ class Store(LegacyStore):
     def _policy(self, db, actor):
         r=db.execute('SELECT * FROM client_policy WHERE client=?',(actor['id'],)).fetchone()
         return dict(r) if r else {'can_write':True,'categories':encode(sorted(PROFILE_KEYS))}
+
+    def stage_config_write(self, client, target, backup_id, identity):
+        """Bind the backup to this connection and record the staged file before publishing it."""
+        with self.db() as db:
+            db.execute('INSERT INTO verify_state(client,baseline_at,target,backup_id,staged_identity,read_in_round) '
+                       'VALUES(?,?,?,?,?,0) ON CONFLICT(client) DO UPDATE SET '
+                       'baseline_at=excluded.baseline_at,target=excluded.target,backup_id=excluded.backup_id,'
+                       'restored_at=NULL,staged_identity=excluded.staged_identity,read_in_round=0',
+                       (client, now(), target, backup_id, identity))
+
+    @staticmethod
+    def _written_target(round_state):
+        if not round_state or round_state['restored_at'] or not round_state['target']:
+            return None
+        target = round_state['target']
+        staged = round_state['staged_identity']
+        # Before finalization, the target path must point to the staged object.
+        # One stat can distinguish both sides of the atomic replacement.
+        if staged is None or file_identity(target) == staged:
+            return target
+        return None
+
+    def mark_config_written(self, client, target, backup_id=None, baseline_at=None):
+        """Finalize a published file, preserving reads already seen for its backup."""
+        with self.db() as db:
+            if not db.execute('SELECT 1 FROM clients WHERE id=?', (client,)).fetchone():
+                return {'status': 'unknown_client'}
+            db.execute('INSERT INTO verify_state(client,baseline_at,target,backup_id) '
+                       'VALUES(?,?,?,?) ON CONFLICT(client) DO UPDATE SET '
+                       'baseline_at=excluded.baseline_at,target=excluded.target,backup_id=excluded.backup_id,'
+                       'restored_at=NULL,staged_identity=NULL,read_in_round=CASE '
+                       'WHEN verify_state.backup_id=excluded.backup_id THEN verify_state.read_in_round END '
+                       'WHERE verify_state.backup_id IS NOT excluded.backup_id OR verify_state.restored_at IS NULL',
+                       (client, baseline_at or now(), str(target), backup_id))
+        return {'status': 'config_written'}
+
+    def mark_config_restored(self, backup_id, *, config_client_id=None):
+        """Close the round bound to the restored backup, if still current."""
+        with self.db() as db:
+            stored = db.execute('SELECT client FROM verify_state WHERE backup_id=?',
+                                (str(backup_id),)).fetchone()
+            if stored:
+                db.execute('UPDATE verify_state SET target=NULL,staged_identity=NULL,restored_at=? '
+                           'WHERE backup_id=?', (now(), str(backup_id)))
+                return {'status': 'config_restored', 'client': stored['client']}
+            if config_client_id and db.execute('SELECT 1 FROM clients WHERE id=?', (config_client_id,)).fetchone():
+                # Recover older unlinked writes without overwriting any newer round.
+                closed_at = now()
+                changed = db.execute('INSERT INTO verify_state(client,baseline_at,backup_id,restored_at) '
+                                     'VALUES(?,?,?,?) ON CONFLICT(client) DO UPDATE SET '
+                                     'backup_id=excluded.backup_id,restored_at=excluded.restored_at '
+                                     'WHERE verify_state.backup_id IS NULL AND verify_state.target IS NULL',
+                                     (config_client_id, closed_at, str(backup_id), closed_at))
+                if changed.rowcount:
+                    return {'status': 'config_restored', 'client': config_client_id}
+        return {'status': 'config_restored', 'client': None}
 
     def principal(self, token):
         with self.db() as db:
@@ -290,7 +360,11 @@ class Store(LegacyStore):
         with self.db() as db:
             actor=self._actor(db,token);self._allow(actor,'profile')
             result=self._profile_view(db,actor,max_chars,history)
-            db.execute('UPDATE clients SET last_read_at=? WHERE id=?',(now(),actor['id']))
+            round_state = db.execute('SELECT target,staged_identity,restored_at,read_in_round '
+                                     'FROM verify_state WHERE client=?', (actor['id'],)).fetchone()
+            if round_state and round_state['read_in_round'] == 0 and self._written_target(round_state):
+                db.execute('UPDATE verify_state SET read_in_round=1 WHERE client=?', (actor['id'],))
+            db.execute('UPDATE clients SET last_read_at=? WHERE id=?', (now(), actor['id']))
             return result
 
     def preview(self, client_id, max_chars=48000):
@@ -448,6 +522,12 @@ class Store(LegacyStore):
             for row in rows:
                 state=db.execute('SELECT last_checked_at,last_status,last_attempt_at FROM review_state WHERE client=?',(row['id'],)).fetchone()
                 row['review']=dict(state) if state else None
+                verify = db.execute('SELECT baseline_at,target,backup_id,restored_at,staged_identity,read_in_round '
+                                    'FROM verify_state WHERE client=?', (row['id'],)).fetchone()
+                row['verify'] = dict(verify) if verify else None
+                if verify:
+                    row['verify']['target'] = self._written_target(verify)
+                    del row['verify']['staged_identity']
         return rows
 
     def pending(self):

@@ -3,6 +3,7 @@ from __future__ import annotations
 import secrets
 import sqlite3
 import time
+from functools import partial
 from pathlib import Path
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import FileResponse, JSONResponse
@@ -34,6 +35,20 @@ def create_app(root, login_secret, port=8798, test_mode=False, launch_ticket=Non
     sources=Sources(store)
     origin = f'http://127.0.0.1:{port}'
     ticket_expires = time.monotonic() + 120
+
+    def project_folders():
+        """Every registered project folder, used to spot a shadowing config."""
+        return [locator['path'] for project in store.projects()
+                for locator in project['locators']]
+
+    def verification_for(client, folders):
+        """The current verification for one connection, incl. same-name configs.
+
+        `verification` never reads a credential and never judges the AI's
+        answer; it only says whether a read arrived after this round started.
+        """
+        return connections.verification(
+            client, connections.same_name_configs(client['name'], folders))
 
     @app.middleware('http')
     async def guard(request: Request, call_next):
@@ -156,7 +171,14 @@ def create_app(root, login_secret, port=8798, test_mode=False, launch_ticket=Non
     def state(request: Request):
         auth(request)
         from . import buildinfo
-        data = {'projects': store.projects(), 'clients': store.clients(), 'pending': store.pending(),
+        clients = store.clients()
+        folders = project_folders()
+        for client in clients:
+            # A connection the owner is about to re-check: is it "本轮收到读取",
+            # "配置已写入" or "还未读"? The label and hints are computed here so
+            # the page and the tests read the same words.
+            client['verification'] = verification_for(client, folders)
+        data = {'projects': store.projects(), 'clients': clients, 'pending': store.pending(),
                 'test_mode': test_mode, 'rules': store.rules(),
                 'sources': store.bus.admin_status(),
                 'build': buildinfo.build_info(
@@ -395,13 +417,38 @@ def create_app(root, login_secret, port=8798, test_mode=False, launch_ticket=Non
             credential = Path(root) / 'credentials' / (connection['id'] + '.key')
             try:
                 connections.atomic_write(credential, token)
-                return connections.apply(root, preview)
+                result = connections.apply(root, preview,
+                                           stage_round=partial(store.stage_config_write, connection['id']))
             except Exception:
                 store.revoke(connection['id'])
                 credential.unlink(missing_ok=True)
                 raise
+            # Staging already bound the backup and established how to recognize
+            # a read during the swap. Finalization can be retried independently.
+            result['client_id'] = connection['id']
+            for attempt in range(2):
+                try:
+                    store.mark_config_written(connection['id'], result['target'], result['backup_id'],
+                                              baseline_at=result['written_at'])
+                    break
+                except Exception:
+                    if attempt == 1:
+                        result['round_record_failed'] = True
+            row = next((c for c in store.clients() if c['id'] == connection['id']), None)
+            if row is not None:
+                result['verification'] = verification_for(row, project_folders())
+            return result
         elif action == 'restore-config':
-            return connections.restore(root, data['backup_id'])
+            result = connections.restore(root, data['backup_id'])
+            closed = store.mark_config_restored(data['backup_id'],
+                                                config_client_id=result.pop('config_client_id'))
+            client_id = closed.get('client')
+            result['client_id'] = client_id
+            if client_id:
+                row = next((c for c in store.clients() if c['id'] == client_id), None)
+                if row is not None:
+                    result['verification'] = verification_for(row, project_folders())
+            return result
         elif action == 'feedback':
             store.feedback(**data)
         else:

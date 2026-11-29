@@ -198,7 +198,10 @@ function page(id) {
   if (id === 'collect') renderCollect();
   if (id === 'access') renderAccess();
   if (id === 'library') renderLibrary();
-  if (id === 'connect') renderImportHistory();
+  if (id === 'connect') {
+    renderClients();
+    renderImportHistory();
+  }
   if (id === 'settings') renderSettings();
   if (focusId === 'decision-view') openDecisionView();
   else if (focusId) {
@@ -1668,6 +1671,10 @@ async function copyText(text) {
 
 const clientName = { codex: 'Codex', 'claude-code': 'Claude Code' };
 let preview = null;
+// The connection whose verification box is open, and the connection the page's
+// "看看是否读到了" asks about. Only a real connection id ever goes here: a
+// preview is a config that has not been written yet, so a preview id must never
+// become the target - it would name a connection the owner never confirmed.
 let selectedClient = null;
 
 const CATEGORY_LABELS = {
@@ -1698,18 +1705,60 @@ function buildCategoryCheckboxes() {
   note.style.gridColumn = '1 / -1';
 }
 
+function verificationTone(stateName) {
+  return { read_this_round: 'ok', config_written: 'warn', not_read: 'info',
+           round_closed: 'info' }[stateName] || 'info';
+}
+
+function fillVerification(box, verification) {
+  clear(box);
+  if (!verification) {
+    box.className = 'callout info';
+    el('p', '还没有本轮验证信息。请先完成一次连接确认。', box);
+    return;
+  }
+  // Labels and hints come from the server so the page and the tests share one
+  // source of truth. Nothing here reads a credential or judges answer quality.
+  box.className = 'callout ' + verificationTone(verification.state);
+  const head = el('p', undefined, box);
+  el('strong', verification.label, head);
+  el('p', verification.detail, box);
+  el('p', verification.stuck_at, box).className = 'hint';
+  if (verification.hints && verification.hints.length) {
+    const list = el('ul', undefined, box);
+    for (const hint of verification.hints) el('li', hint, list);
+  }
+}
+
+function showVerification(client) {
+  const box = $('verify-status');
+  box.hidden = false;
+  fillVerification(box, client?.verification);
+  $('verify-step').hidden = false;
+  $('verify-step').scrollIntoView({ behavior: 'smooth', block: 'center' });
+}
+
 function renderClients() {
   const out = clear($('client-list'));
   const active = (state.clients || []).filter(c => !c.revoked && c.project === null);
+  // The verification box and "看看是否读到了" both follow `selectedClient`. A
+  // revoke from this page clears it, but a revoke from “AI 读取” (or any other
+  // refresh that drops the connection) used to leave the old id in place: the
+  // box kept showing a finished verdict, and the next check refused to answer
+  // even when exactly one active connection remained. Drop a target that is no
+  // longer an active connection whenever the card list is rebuilt.
+  if (selectedClient && !active.some(c => c.id === selectedClient)) {
+    selectedClient = null;
+    $('verify-step').hidden = true;
+  }
   if (!active.length) {
     el('p', '还没有 AI 能读到你的上下文。点下面的“添加一个 AI”开始。', out).className = 'hint';
   }
   for (const client of active) {
     const card = el('article', undefined, out);
     el('strong', clientName[client.name] || client.name, card);
-    el('p', client.last_read_at
-      ? `上次读取：${relative(client.last_read_at)}`
-      : '还没有看到它读取过。连接好后，请到 AI 里试一次。', card).className = 'hint';
+    const verifyBox = el('div', undefined, card);
+    fillVerification(verifyBox, client.verification);
     const detail = el('details', undefined, card);
     el('summary', '它最近做了什么', detail);
     const dl = el('dl', undefined, detail); dl.className = 'kv';
@@ -1724,8 +1773,7 @@ function renderClients() {
     const verify = el('button', '试试它是否认识我', actions);
     verify.onclick = () => {
       selectedClient = client.id;
-      $('verify-step').hidden = false;
-      $('verify-step').scrollIntoView({ behavior: 'smooth', block: 'center' });
+      showVerification(client);
     };
     const stop = el('button', '不再让它读取', actions);
     stop.className = 'danger';
@@ -1738,6 +1786,13 @@ function renderClients() {
       if (!yes) return;
       await act('revoke', { id: client.id });
       await refresh();
+      // The verification box belonged to the connection that may no longer
+      // read anything. Drop it instead of leaving a verdict the next "看看是否
+      // 读到了" would have to refuse to answer for.
+      if (selectedClient === client.id) {
+        selectedClient = null;
+        $('verify-step').hidden = true;
+      }
       tell('已停止。', 'ok');
     });
   }
@@ -1756,7 +1811,11 @@ $('connect-preview').onclick = () => run(async () => {
   preview = await act('connect-preview', {
     client: $('client').value, can_write: $('can-write').checked, categories,
   });
-  selectedClient = preview.client_id;
+  // No `selectedClient` here: the preview names a connection that does not
+  // exist until the owner confirms it, and pointing the box (and the next
+  // "看看是否读到了") at that unconfirmed id would either lose the connection
+  // whose verification area is open or silently retarget it to whatever single
+  // connection happens to be active.
   $('connection-preview').hidden = false;
   $('preview-summary').textContent = `将在你的电脑上更新：${preview.target}。`
     + (preview.replaces_personal_context
@@ -1767,8 +1826,11 @@ $('connect-preview').onclick = () => run(async () => {
 });
 
 function invalidatePreview() {
+  // Drop only the unfinished preview. `selectedClient` still names the
+  // connection whose verification box is open (or was last written), so
+  // "看看是否读到了" keeps asking about that connection when the owner
+  // tweaks the add-AI form afterwards.
   preview = null;
-  selectedClient = null;
   $('connection-preview').hidden = true;
 }
 $('client').onchange = invalidatePreview;
@@ -1777,12 +1839,26 @@ $('can-write').onchange = invalidatePreview;
 
 $('connect-apply').onclick = () => run(async () => {
   if (!preview) throw new Error('请先点“下一步：看看会改什么”。');
+  // The connection being written is the one this preview belongs to, and its id
+  // is pinned before the first await. `selectedClient` follows the card the
+  // owner clicked last ("试试它是否认识我"), so reading it after the write would
+  // let another connection's old success pose as this round's result.
+  const previewId = preview.client_id;
   const result = await act('connect-apply', { preview_id: preview.preview_id });
-  $('config-backup').value = result.backup_id;
-  $('verify-step').hidden = false;
+  const appliedId = result.client_id || previewId;
+  // Always keep the backup id from a successful write - even when recording the
+  // round in the database failed - so the owner can still restore the file.
+  if (result.backup_id) $('config-backup').value = result.backup_id;
   $('connect-apply').disabled = true;
   await refresh();
-  tell('已连接。重新打开这个 AI，把下面那段话发给它试试。', 'ok');
+  if (appliedId) selectedClient = appliedId;
+  const client = state.clients.find(c => c.id === appliedId);
+  showVerification(client || { verification: result.verification });
+  if (result.round_record_failed) {
+    tell('已连接，但本轮验证记录没写上。配置已经更新；下面的备份编号仍可用来找回原设置。', 'warn');
+  } else {
+    tell('已连接。先把下面这个 AI 完全退出再重新打开，把下面那段话发给它试试。', 'ok');
+  }
 });
 
 $('copy').onclick = () => run(async () => {
@@ -1790,15 +1866,48 @@ $('copy').onclick = () => run(async () => {
   tell('已复制。到 AI 的聊天框粘贴并发送。', 'ok');
 });
 $('check').onclick = () => run(async () => {
+  // Pin the connection this click is about *before* the first await. `refresh()`
+  // takes a round trip, and while it runs the owner can click another card's
+  // "试试它是否认识我", which repoints `selectedClient`. Reading it after the
+  // await would then answer for a connection they did not ask about.
+  const targetId = selectedClient;
   await refresh();
-  const client = state.clients.find(c => c.id === selectedClient);
-  $('read-result').textContent = client?.last_read_at
-    ? '它已经读过了。请看看回答里是否真的用上了你的背景和偏好。'
-    : '还没有看到它读取。请重新打开 AI，发出上面那段话，再回来检查。';
+  let client = state.clients.find(c => c.id === targetId && !c.revoked && c.project === null);
+  if (!client && targetId) {
+    // The connection whose box is open is gone. Falling back to another
+    // connection here would present a different connection's read as the
+    // answer to this click, so say so and let the owner pick a card again.
+    throw new Error('这个连接已经不在了。请在下面重新点“试试它是否认识我”，再检查是否读到了。');
+  }
+  // Prefer the round-scoped verification over a bare last_read_at: an old read
+  // must not look like a successful test of the config just written.
+  if (!client) {
+    const active = (state.clients || []).filter(c => !c.revoked && c.project === null);
+    if (active.length === 1) {
+      selectedClient = active[0].id;
+      client = active[0];
+    } else {
+      throw new Error('请先在连接卡片里点“试试它是否认识我”，再检查是否读到了。');
+    }
+  }
+  // The box now shows this connection, so the page's target follows the box.
+  selectedClient = client.id;
+  showVerification(client);
 });
 $('config-restore').onclick = () => run(async () => {
-  await act('restore-config', { backup_id: $('config-backup').value });
-  tell('已找回原来的设置。', 'ok');
+  const restored = await act('restore-config', { backup_id: $('config-backup').value });
+  await refresh();
+  const clientId = restored.client_id;
+  if (clientId) selectedClient = clientId;
+  if (clientId && restored.verification) {
+    const client = state.clients.find(c => c.id === clientId);
+    showVerification(client || { verification: restored.verification });
+  }
+  if (clientId) {
+    tell('已找回原来的设置。本轮验证已结束；要重新验证，请先点“不再让它读取”，再重新添加并确认连接。', 'ok');
+  } else {
+    tell('已找回原来的设置。但本轮验证记录没对上，请在连接卡片里确认状态。', 'warn');
+  }
 });
 
 /* ── External sources ───────────────────────────────────────────────── */
