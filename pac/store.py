@@ -11,6 +11,8 @@ from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .clients import CONNECTION_NAMES
+
 
 def now():
     return datetime.now(timezone.utc).isoformat()
@@ -334,8 +336,8 @@ class Store:
             db.execute('UPDATE projects SET archived_at=?,revision=revision+1 WHERE id=?', (now(), project))
 
     def connect(self, name, project=None, profile=False, identifier=None, token=None):
-        if name not in ('codex', 'claude-code'):
-            raise ValueError('首版支持 Codex 和 Claude Code')
+        if name not in CONNECTION_NAMES:
+            raise ValueError('首版支持 Codex、Claude Code 和 Nous')
         if not project and not profile:
             raise ValueError('至少选择一个允许的范围')
         identifier, token = identifier or uid(), token or 'pcp_' + secrets.token_urlsafe(32)

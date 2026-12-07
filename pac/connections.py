@@ -13,6 +13,8 @@ from pathlib import Path
 import sys
 import uuid
 
+from .clients import CONFIG_CLIENTS, CONNECTION_NAMES
+
 
 def user_target(client, home=None):
     base = Path(home or Path.home()).resolve()
@@ -47,7 +49,7 @@ def configured_client_id(root, client, home=None):
 def reconcile_user_clients(store, root, home=None):
     """Retire duplicate preview-era credentials, keeping the configured one."""
     rows = [r for r in store.clients() if r['project'] is None and not r['revoked']]
-    for client in ('codex', 'claude-code'):
+    for client in CONFIG_CLIENTS:
         matches = [r for r in rows if r['name'] == client]
         if len(matches) < 2:
             continue
@@ -60,6 +62,10 @@ def reconcile_user_clients(store, root, home=None):
 
 
 def plan(root, client, project_path, client_id, user_level=False, home=None):
+    if client not in CONNECTION_NAMES:
+        raise ValueError('未知客户端')
+    if client not in CONFIG_CLIENTS:
+        raise ValueError('这个连接名直接使用密钥文件接入，不需要写入客户端配置')
     project_path = Path(home or Path.home()).resolve() if user_level else Path(project_path).resolve()
     if not project_path.is_dir():
         raise ValueError('项目目录不存在')

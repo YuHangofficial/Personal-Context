@@ -7,6 +7,7 @@ from datetime import datetime, timezone, timedelta
 from .connections import file_identity
 from .store import Store as LegacyStore, Denied, PROFILE_KEYS, encode, now, uid
 from .store import backfill_default_deny_policy
+from .clients import CONNECTION_NAMES
 from .bus.store import Store as BusStore
 
 #: Fields this layer understands but the legacy store does not. They are stripped
@@ -74,8 +75,8 @@ class Store(LegacyStore):
         owner has to repair.
         """
         can_write, categories = explicit_policy(can_write, categories)
-        if name not in ('codex', 'claude-code'):
-            raise ValueError('首版支持 Codex 和 Claude Code')
+        if name not in CONNECTION_NAMES:
+            raise ValueError('首版支持 Codex、Claude Code 和 Nous')
         identifier, token = identifier or uid(), token or 'pcp_' + secrets.token_urlsafe(32)
         with self.db() as db:
             if project:

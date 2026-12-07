@@ -1668,7 +1668,7 @@ async function copyText(text) {
 
 /* ── Connected AI clients ───────────────────────────────────────────── */
 
-const clientName = { codex: 'Codex', 'claude-code': 'Claude Code' };
+const clientName = { codex: 'Codex', 'claude-code': 'Claude Code', nous: 'Nous' };
 let preview = null;
 // The connection whose verification box is open, and the connection the page's
 // "看看是否读到了" asks about. Only a real connection id ever goes here: a

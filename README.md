@@ -76,8 +76,11 @@ Personal Context 是一个本地优先的个人上下文管理工具：你在自
 
 ## AI 连接的实际支持情况
 
-- 支持的客户端：**Claude Code**（写入 `~/.claude.json` 的 MCP 配置）与
-  **Codex**（写入 CODEX_HOME 或 `~/.codex` 的 `config.toml`）。
+- 可签发的首类连接名：**Codex**、**Claude Code**、**Nous**，唯一定义在
+  `pac/clients.py`。
+- 可写入客户端配置的客户端：**Claude Code**（`~/.claude.json` 的 MCP 配置）与
+  **Codex**（CODEX_HOME 或 `~/.codex` 的 `config.toml`）。**Nous** 是一次性决策包
+  的领取客户端，只读取独立密钥文件，不写入任何客户端配置。
 - 项目内的同名连接可能优先，实际读取必须按页面步骤验证。
 - 读取与写入通过 MCP（`personal-context` 服务）或本地 REST 通道；接口见
   [PROFILE_API.md](docs/PROFILE_API.md) 与 [Agent 接入说明](docs/agent-integration.md)。

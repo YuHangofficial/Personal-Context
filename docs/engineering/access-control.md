@@ -13,6 +13,10 @@
 客户端**自报**的 `agent_id`/`source_id` 不参与判定；`pac/service.py` 的参数
 白名单精确匹配，多余参数整单拒绝。
 
+连接名（`clients.name`）的可签发集合由 `pac/clients.py` 的 `CONNECTION_NAMES`
+唯一定义：`codex`、`claude-code`、`nous`。连接名只是展示与审计标签，认证仍然
+只看凭据摘要；`nous` 是领取一次性决策包的客户端，不写入任何客户端配置。
+
 ## 2. 资源与动作
 
 动作：`read`（画像读取/来源读取）、`propose`（写入建议）、`review`（批准/驳回，
